@@ -505,3 +505,52 @@ func TestOfficeFilesMixedWithImagesKeepTheMarkerRules(t *testing.T) {
 		t.Fatal(string(raw))
 	}
 }
+
+func TestFileBlocksWithoutADataURLKeepTheirBytes(t *testing.T) {
+	cases := []struct {
+		block any
+		want  string
+	}{
+		{map[string]any{"type": "file", "base64": "ZG9jeC1D", "mime_type": docxType, "filename": "plan.docx"}, docxType},
+		{map[string]any{"type": "file", "base64": "ZG9jeC1D", "mimeType": docxType}, docxType},
+		{map[string]any{"type": "file", "base64": "ZG9jeC1D", "mediaType": xlsxType}, xlsxType},
+		{map[string]any{"type": "file", "base64": "ZG9jeC1D", "mime_type": ""}, "application/octet-stream"},
+		{map[string]any{"type": "file", "base64": "ZG9jeC1D", "filename": "opaque.bin"}, "application/octet-stream"},
+		{map[string]any{"type": "image", "base64": "ZG9jeC1D", "mime_type": "image/png"}, "image/png"},
+		{map[string]any{"type": "input_file", "file_data": "ZG9jeC1D"}, "application/octet-stream"},
+		{map[string]any{"type": "file", "file": map[string]any{"filename": "opaque.bin", "file_data": "ZG9jeC1D"}}, "application/octet-stream"},
+		{map[string]any{"inlineData": map[string]any{"data": "ZG9jeC1D"}}, "application/octet-stream"},
+		{map[string]any{"type": "document", "source": map[string]any{"type": "base64", "data": "ZG9jeC1D"}}, "application/octet-stream"},
+	}
+	for _, c := range cases {
+		rec := &mediaChecker{decision: Decision{Action: ActionAllow, Detail: map[string]any{"intent_metadata_json": `{"nontext_status":"skipped_unsupported"}`}}}
+		g := mediaGuard(t, rec, FailClosed)
+		input := map[string]any{"query": "summarize the files", "files": []any{c.block}}
+		if _, err := g.CheckToolCall(context.Background(), "s", "files", input); err != nil {
+			t.Fatalf("%v: %v", c.block, err)
+		}
+		r := rec.requests[0]
+		if got := attachmentPairs(r.Content.Attachments); len(got) != 1 || got[0] != [2]string{c.want, "ZG9jeC1D"} {
+			t.Fatalf("%v: attachments %v", c.block, got)
+		}
+		for _, text := range []string{r.Content.Full, r.Operation.ToolArgsJSON} {
+			if strings.Contains(text, "ZG9jeC1D") || !strings.Contains(text, "summarize the files") {
+				t.Fatalf("%v: text view %s", c.block, text)
+			}
+		}
+	}
+	mixed := []any{
+		map[string]any{"type": "text", "text": "Check these files"},
+		map[string]any{"type": "input_file", "filename": "a.docx", "file_data": "data:" + docxType + ";base64,ZG9jeC1O"},
+		map[string]any{"inline_data": map[string]any{"mime_type": xlsxType, "data": "eGxzeC1P"}},
+		map[string]any{"type": "file", "filename": "opaque.bin", "base64": "dW5rbm93bi1Q"},
+	}
+	got := attachmentPairs(ExtractAttachments(mixed))
+	want := [][2]string{{docxType, "ZG9jeC1O"}, {xlsxType, "eGxzeC1P"}, {"application/octet-stream", "dW5rbm93bi1Q"}}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] {
+		t.Fatalf("mixed attachments %v", got)
+	}
+	if items := ExtractAttachments(map[string]any{"type": "file", "base64": "policy-restricted text"}); len(items) != 1 || items[0].MediaType != "unresolved" || items[0].DataBase64 != "" {
+		t.Fatalf("ordinary text sent as file bytes: %v", items)
+	}
+}

@@ -5,7 +5,7 @@ The Go SDK shares the existing Python/endpoint receiver contract:
 not require another decoding route for this sender.
 
 The SDK sends every inline file with every check, whatever its type, with the
-type the request declares (lowercased; empty or over 128 characters becomes
+type the request declares (lowercased; missing, empty or over 128 characters becomes
 `application/octet-stream`). It never drops a file for its type and has no
 setting of its own. PE reads images and PDFs; other types are sent but not read
 and follow each control's oversized-file handling. Policy Enforcer inspects attachments only when a control that runs at that

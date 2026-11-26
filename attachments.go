@@ -63,6 +63,33 @@ func inlineSource(src map[string]any) bool {
 	return declared
 }
 
+// fileMIME reads the type a LangChain-style file block declares under any of its aliases.
+func fileMIME(block map[string]any) string {
+	for _, key := range []string{"mime_type", "mimeType", "mediaType"} {
+		if mime, ok := block[key].(string); ok {
+			return mime
+		}
+	}
+	return ""
+}
+
+// encodedFile accepts only a base64 shape, so ordinary text in a file-shaped field stays text.
+func encodedFile(data string) bool {
+	symbols, padding := 0, 0
+	for i := 0; i < len(data); i++ {
+		switch c := data[i]; {
+		case c == '=' && padding < 2:
+			padding++
+		case padding == 0 && (c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '+' || c == '/'):
+			symbols++
+		default:
+			return false
+		}
+	}
+	n := symbols + padding
+	return symbols > 0 && n%4 != 1 && (padding == 0 || n%4 == 0)
+}
+
 // ExtractAttachments normalizes recognized inline provider content, without URL fetches or file reads.
 // Callers must check per-agent permission first. Traversal and encoded transport size are bounded.
 func ExtractAttachments(value any) []Attachment {
@@ -100,6 +127,14 @@ func ExtractAttachments(value any) []Attachment {
 		}
 		add("unresolved", "")
 	}
+	// OpenAI file_data is normally a data URL; raw base64 there is still a file of unknown type.
+	fileData := func(value any) {
+		if s, ok := value.(string); ok && encodedFile(s) {
+			add("", s)
+			return
+		}
+		url(value)
+	}
 	var walk func(any, int)
 	walk = func(v any, depth int) {
 		if overCount {
@@ -122,11 +157,13 @@ func ExtractAttachments(value any) []Attachment {
 				url(x["image_url"])
 				return
 			case "input_file":
-				url(x["file_data"])
+				fileData(x["file_data"])
 				return
 			case "file":
 				if f, ok := x["file"].(map[string]any); ok {
-					url(f["file_data"])
+					fileData(f["file_data"])
+				} else if data, ok := x["base64"].(string); ok && encodedFile(data) {
+					add(fileMIME(x), data)
 				} else {
 					add("unresolved", "")
 				}
@@ -139,6 +176,8 @@ func ExtractAttachments(value any) []Attachment {
 					mime, _ := src["media_type"].(string)
 					data, _ := src["data"].(string)
 					add(mime, data)
+				} else if data, ok := x["base64"].(string); ok && encodedFile(data) {
+					add(fileMIME(x), data)
 				} else if x["type"] == "image" {
 					add("unresolved", "")
 				}
@@ -229,6 +268,12 @@ func omitMediaBytes(in, out map[string]any) {
 		omit(out, "file_data")
 	case "file":
 		omit(out["file"], "file_data")
+	}
+	switch in["type"] {
+	case "image", "document", "file":
+		if data, ok := in["base64"].(string); ok && encodedFile(data) {
+			omit(out, "base64")
+		}
 	}
 	for _, key := range []string{"inlineData", "inline_data"} {
 		if _, ok := in[key].(map[string]any); ok {
