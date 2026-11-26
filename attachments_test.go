@@ -31,13 +31,18 @@ func (m *mediaChecker) Check(_ context.Context, r CheckRequest) (Decision, error
 type mediaProvider struct {
 	body  string
 	calls int
+	reply string
 }
 
 func (m *mediaProvider) RoundTrip(r *http.Request) (*http.Response, error) {
 	b, _ := io.ReadAll(r.Body)
 	m.body = string(b)
 	m.calls++
-	return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{}`))}, nil
+	reply := m.reply
+	if reply == "" {
+		reply = `{}`
+	}
+	return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(reply))}, nil
 }
 
 func mediaGuard(t *testing.T, checker *mediaChecker, mode FailMode) *Guard {
@@ -342,7 +347,7 @@ func TestTypedToolInputMediaInspected(t *testing.T) {
 }
 
 func TestMediaAcknowledgmentAcceptsNoControlsSkip(t *testing.T) {
-	for status, want := range map[string]bool{"decoded": true, "skipped_no_controls": true, "uninspected": false, "skipped_disabled": false, "skipped_oversize": true} {
+	for status, want := range map[string]bool{"decoded": true, "skipped_no_controls": true, "uninspected": false, "skipped_disabled": false, "skipped_oversize": true, "skipped_unsupported": true} {
 		dec := Decision{Action: ActionAllow, Detail: map[string]any{"intent_metadata_json": `{"nontext_status":"` + status + `"}`}}
 		if _, ok := mediaAcknowledgment(dec); ok != want {
 			t.Errorf("%s acknowledged=%v, want %v", status, ok, want)
@@ -375,5 +380,128 @@ func TestWithoutAttachmentsKeepsTextAndSendsNoMedia(t *testing.T) {
 			t.Fatalf("text view changed:\n%s\n%s", full, sent.Full)
 		}
 		full = sent.Full
+	}
+}
+
+const (
+	docxType = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+	xlsxType = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+)
+
+func attachmentPairs(items []Attachment) [][2]string {
+	var out [][2]string
+	for _, item := range items {
+		out = append(out, [2]string{item.MediaType, item.DataBase64})
+	}
+	return out
+}
+
+func TestAnyInlineFileTypeReachesPEWithItsDeclaredType(t *testing.T) {
+	openAI := `{"model":"gpt-4o-mini","input":[{"role":"user","content":[` +
+		`{"type":"input_text","text":"summarize the files"},` +
+		`{"type":"input_file","filename":"plan.docx","file_data":"data:` + docxType + `;base64,ZG9jeA=="},` +
+		`{"type":"input_file","filename":"budget.xlsx","file_data":"data:` + xlsxType + `;base64,eGxzeA=="},` +
+		`{"type":"input_file","file_data":"data:text/csv;charset=utf-8;base64,YSxi"},` +
+		`{"type":"input_file","file_data":"data:Application/ZIP;base64,emlw"},` +
+		`{"type":"input_image","image_url":"data:image/png;base64,cG5n"}]}]}`
+	anthropic := `{"model":"claude","messages":[{"role":"user","content":[` +
+		`{"type":"text","text":"summarize the files"},` +
+		`{"type":"document","source":{"type":"base64","media_type":"` + docxType + `","data":"ZG9jeA=="}},` +
+		`{"type":"document","source":{"type":"base64","media_type":"` + xlsxType + `","data":"eGxzeA=="}},` +
+		`{"type":"document","source":{"type":"base64","media_type":"","data":"Ymlu"}},` +
+		`{"type":"document","source":{"type":"text","media_type":"text/plain","data":"deny"}},` +
+		`{"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"anBn"}}]}]}`
+	cases := []struct {
+		url, body, reply string
+		want             [][2]string
+	}{
+		{"https://api.openai.com/v1/responses", openAI, `{"output":[]}`, [][2]string{{docxType, "ZG9jeA=="}, {xlsxType, "eGxzeA=="}, {"text/csv", "YSxi"}, {"application/zip", "emlw"}, {"image/png", "cG5n"}}},
+		{"https://api.anthropic.com/v1/messages", anthropic, "", [][2]string{{docxType, "ZG9jeA=="}, {xlsxType, "eGxzeA=="}, {"application/octet-stream", "Ymlu"}, {"image/jpeg", "anBn"}}},
+	}
+	for _, c := range cases {
+		rec := &mediaChecker{decision: Decision{Action: ActionAllow, Detail: map[string]any{"intent_metadata_json": `{"nontext_status":"skipped_unsupported"}`}}}
+		g := mediaGuard(t, rec, FailClosed)
+		base := &mediaProvider{reply: c.reply}
+		req, _ := http.NewRequest("POST", c.url, strings.NewReader(c.body))
+		resp, err := g.WrapRoundTripper(base).RoundTrip(req)
+		if err != nil {
+			t.Fatalf("%s: skipped_unsupported must allow: %v", c.url, err)
+		}
+		resp.Body.Close()
+		if base.body != c.body {
+			t.Fatalf("%s: provider body was changed", c.url)
+		}
+		sent := rec.requests[0]
+		got := attachmentPairs(sent.Content.Attachments)
+		if len(got) != len(c.want) {
+			t.Fatalf("%s: attachments %v, want %v", c.url, got, c.want)
+		}
+		for i := range got {
+			if got[i] != c.want[i] {
+				t.Fatalf("%s: attachments %v, want %v", c.url, got, c.want)
+			}
+		}
+		if !strings.Contains(sent.Content.Full, "summarize the files") {
+			t.Fatalf("%s: text hidden from policy: %s", c.url, sent.Content.Full)
+		}
+		for _, b := range []string{"ZG9jeA", "eGxzeA", "YSxi", "emlw", "cG5n", "Ymlu", "anBn"} {
+			if strings.Contains(sent.Content.Full, b) {
+				t.Fatalf("%s: %s entered policy text: %s", c.url, b, sent.Content.Full)
+			}
+		}
+	}
+}
+
+func TestUndeclaredOrOverlongTypesGoAsOctetStream(t *testing.T) {
+	long := "application/" + strings.Repeat("x", 140)
+	items := ExtractAttachments([]any{
+		map[string]any{"type": "input_file", "file_data": "data:;base64,Ymlu"},
+		map[string]any{"type": "input_file", "file_data": "data:" + long + ";base64,Ymlu"},
+		map[string]any{"inline_data": map[string]any{"mime_type": long, "data": "Ymlu"}},
+	})
+	if len(items) != 3 {
+		t.Fatal(items)
+	}
+	for _, item := range items {
+		if item.MediaType != "application/octet-stream" || item.DataBase64 != "Ymlu" {
+			t.Fatal(items)
+		}
+	}
+}
+
+func TestInlineFileBytesLeaveNonJSONText(t *testing.T) {
+	text := "tool said {'type': 'document', 'source': {'type': 'base64', 'media_type': '" + docxType + "', 'data': 'ZG9jeA=='}} and data:application/zip;base64,emlw"
+	got := mediaAuditText(text)
+	if strings.Contains(got, "ZG9jeA") || strings.Contains(got, "emlw") || !strings.Contains(got, "tool said") {
+		t.Fatal(got)
+	}
+	plain := "{'type': 'text', 'media_type': 'text/plain', 'data': 'quarterly figures'}"
+	if mediaAuditText(plain) != plain {
+		t.Fatal("text source hidden from policy")
+	}
+}
+
+func TestOfficeFilesMixedWithImagesKeepTheMarkerRules(t *testing.T) {
+	file := func(mime string, size int) any {
+		return map[string]any{"type": "input_file", "file_data": "data:" + mime + ";base64," + zeroPDFBase64(size)}
+	}
+	items := ExtractAttachments([]any{file(docxType, 25<<20), file(xlsxType, 10<<20), file("image/png", 3)})
+	body, _ := json.Marshal(CheckRequest{Content: Content{Full: "read these", Attachments: items}})
+	if len(body) >= 40<<20 {
+		t.Fatalf("check body %d bytes, over Prism's 40 MiB limit", len(body))
+	}
+	if len(items) != 3 || items[0].MediaType != docxType || items[0].DataBase64 != zeroPDFBase64(25<<20) || items[2].MediaType != "image/png" || items[2].DataBase64 != "AAAA" {
+		t.Fatal("the files that fit must keep their bytes and types")
+	}
+	if raw, _ := json.Marshal(items[1]); string(raw) != `{"id":"attachment-2","media_type":"`+xlsxType+`","data_base64":"","oversize":{"observed_bytes":10485760,"scope":"file"}}` {
+		t.Fatal(string(raw))
+	}
+	var blocks []any
+	for i := 0; i <= maxAttachments; i++ {
+		blocks = append(blocks, file([]string{docxType, xlsxType, "image/png"}[i%3], 3))
+	}
+	items = ExtractAttachments(blocks)
+	if raw, _ := json.Marshal(items); len(items) != 1 || string(raw) != `[{"id":"attachment-count","media_type":"unresolved","data_base64":"","oversize":{"limit_attachments":10,"observed_attachments":11,"scope":"attachment_count"}}]` {
+		t.Fatal(string(raw))
 	}
 }

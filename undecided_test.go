@@ -11,7 +11,7 @@ import (
 // carries an accepted media acknowledgement. Matches the Rust client.
 func TestUndecidedVerdictFollowsFailMode(t *testing.T) {
 	for _, verdict := range []string{`"indeterminate"`, `""`, `"escalate"`} {
-		for _, ack := range []string{"decoded", "skipped_no_controls", "skipped_oversize"} {
+		for _, ack := range []string{"decoded", "skipped_no_controls", "skipped_oversize", "skipped_unsupported"} {
 			for _, mode := range []FailMode{FailOpen, FailClosed} {
 				body := `{"decision":` + verdict + `,"reason":"","request_id":"req-u","detail":{"intent_metadata_json":"{\"nontext_status\":\"` + ack + `\"}"}}`
 				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

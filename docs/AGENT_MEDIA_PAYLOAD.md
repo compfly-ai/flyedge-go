@@ -4,22 +4,27 @@ The Go SDK shares the existing Python/endpoint receiver contract:
 `content.attachments` in the signed `/v1/flyedge/check` request. Prism and PE do
 not require another decoding route for this sender.
 
-The SDK sends inline images and PDFs with every check. It has no setting of its
-own. Policy Enforcer inspects attachments only when a control that runs at that
+The SDK sends every inline file with every check, whatever its type, with the
+type the request declares (lowercased; empty or over 128 characters becomes
+`application/octet-stream`). It never drops a file for its type and has no
+setting of its own. PE reads images and PDFs; other types are sent but not read
+and follow each control's oversized-file handling. Policy Enforcer inspects attachments only when a control that runs at that
 stage has image and PDF processing turned on for the agent; otherwise it answers
 `skipped_no_controls` and evaluates the text alone.
 
-`WrapRoundTripper` extracts inline provider blocks before the check. Tool helpers
+`WrapRoundTripper` extracts inline provider blocks before the check, for Chat
+Completions, Messages, Gemini and the Responses `input`. Tool helpers
 use the same normalization and a separate text-only view, so attachment bytes
 never enter policy text while the original provider/tool input is preserved.
 Plain encoded user text keeps its existing text route; it is not decoded as an
 attachment. URL/file references are unresolved; the SDK never fetches a URL or
 reads an arbitrary local path to obtain bytes.
 
-Normalization bounds recursion, visited nodes and transport size (16 MiB encoded
-budget). Attachment bytes contribute to the content hash. The allow path requires
-`nontext_status` of `decoded`, `skipped_no_controls` or `skipped_oversize` (the
-agent's controls let files over their size limit through uninspected).
+Normalization bounds recursion, visited nodes and transport size (25 MiB of files;
+a file past the budget goes as a size marker, more than 10 files as a count marker). Attachment bytes contribute to the content hash. The allow path requires
+`nontext_status` of `decoded`, `skipped_no_controls`, `skipped_oversize` or
+`skipped_unsupported` (the agent's controls let files over their size limit, or of
+a type PE does not read, through uninspected).
 A request with attachments is never re-checked without them. A missing
 acknowledgment or a technical media error follows the configured FailMode:
 FailClosed blocks and FailOpen allows. A `nontext_uninspected` or

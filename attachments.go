@@ -13,12 +13,12 @@ import (
 const mediaTransportLimit = (40 << 20) - (1 << 20)
 const maxAttachments = 10
 
-var mediaURLPattern = regexp.MustCompile(`(?i)data:(?:image/[\w.+-]+|application/pdf);base64,[A-Za-z0-9+/=\r\n\t ]+`)
-var mediaMIMEPattern = regexp.MustCompile(`(?i)["'](?:media_type|mime_type|mimeType)["']\s*:\s*["'](?:image/[^"']+|application/pdf)["']`)
+var mediaURLPattern = regexp.MustCompile(`(?i)data:[^;,\s"']*(?:;[^;,\s"']*)*;base64,[A-Za-z0-9+/=\r\n\t ]+`)
+var mediaMIMEPattern = regexp.MustCompile(`(?i)["'](?:media_type|mime_type|mimeType)["']\s*:\s*["']([^"']*)["']`)
 var mediaFieldPattern = regexp.MustCompile(`(["'](?:data|base64|file_data)["']\s*:\s*)["'][A-Za-z0-9+/=\r\n\t ]+["']`)
 
 func mediaAuditText(text string) string {
-	// JSON is scrubbed by structure, so only image and PDF bytes go; other fields named data stay.
+	// JSON is scrubbed by structure, so only inline file bytes go; other fields named data stay.
 	if t := strings.TrimSpace(text); strings.HasPrefix(t, "{") || strings.HasPrefix(t, "[") {
 		dec := json.NewDecoder(strings.NewReader(t))
 		dec.UseNumber()
@@ -33,10 +33,34 @@ func mediaAuditText(text string) string {
 		}
 	}
 	text = mediaURLPattern.ReplaceAllString(text, "[inline media omitted]")
-	if mediaMIMEPattern.MatchString(text) {
-		text = mediaFieldPattern.ReplaceAllString(text, `${1}"[inline media omitted]"`)
+	for _, m := range mediaMIMEPattern.FindAllStringSubmatch(text, -1) {
+		// Anthropic text sources declare text/plain and carry readable text, not file bytes.
+		if !strings.EqualFold(m[1], "text/plain") {
+			return mediaFieldPattern.ReplaceAllString(text, `${1}"[inline media omitted]"`)
+		}
 	}
 	return text
+}
+
+// attachmentType keeps the declared type of every file. PE inspects images and PDFs and applies
+// each control's oversize action to the rest, so the SDK never drops a file for its type.
+func attachmentType(mime string) string {
+	mime, _, _ = strings.Cut(mime, ";")
+	mime = strings.ToLower(strings.TrimSpace(mime))
+	if mime == "" || len(mime) > 128 {
+		return "application/octet-stream"
+	}
+	return mime
+}
+
+// inlineSource reports whether an Anthropic-style source carries file bytes. A text, URL or file
+// source is policy text or a reference, not an attachment.
+func inlineSource(src map[string]any) bool {
+	if typ, ok := src["type"].(string); ok {
+		return typ == "base64"
+	}
+	_, declared := src["media_type"].(string)
+	return declared
 }
 
 // ExtractAttachments normalizes recognized inline provider content, without URL fetches or file reads.
@@ -46,8 +70,8 @@ func ExtractAttachments(value any) []Attachment {
 	nodes, size := 0, 0
 	incomplete, overCount := false, false
 	add := func(mime, data string) {
-		if len(mime) > 128 {
-			mime = "unresolved"
+		if mime != "unresolved" {
+			mime = attachmentType(mime)
 		}
 		if len(items) >= maxAttachments {
 			overCount = true
@@ -69,7 +93,8 @@ func ExtractAttachments(value any) []Attachment {
 			value = m["url"]
 		}
 		s, _ := value.(string)
-		if at := strings.Index(s, ";base64,"); strings.HasPrefix(s, "data:") && at > 5 && at < 150 {
+		// A comma ends a data URL header, so ";base64," after one is inside the payload.
+		if at := strings.Index(s, ";base64,"); strings.HasPrefix(s, "data:") && at >= 5 && !strings.Contains(s[:at], ",") {
 			add(s[5:at], s[at+8:])
 			return
 		}
@@ -108,8 +133,8 @@ func ExtractAttachments(value any) []Attachment {
 				return
 			case "image", "document":
 				if src, ok := x["source"].(map[string]any); ok {
-					if src["type"] != "base64" && !isMediaMIME(src["media_type"]) {
-						return // a text document is policy text, not an attachment
+					if !inlineSource(src) {
+						return
 					}
 					mime, _ := src["media_type"].(string)
 					data, _ := src["data"].(string)
@@ -183,7 +208,7 @@ func policyValue(v any, depth int) any {
 	}
 }
 
-// omitMediaBytes replaces only the bytes of a recognized image or PDF block in out, the policy copy of
+// omitMediaBytes replaces only the bytes of a recognized inline file block in out, the policy copy of
 // in. Its text, references and sibling fields stay visible to policy; a text document is left whole.
 // Data URIs in strings are already removed by mediaAuditText.
 func omitMediaBytes(in, out map[string]any) {
@@ -197,7 +222,7 @@ func omitMediaBytes(in, out map[string]any) {
 	}
 	switch in["type"] {
 	case "image", "document":
-		if src, ok := in["source"].(map[string]any); ok && (src["type"] == "base64" || isMediaMIME(src["media_type"])) {
+		if src, ok := in["source"].(map[string]any); ok && inlineSource(src) {
 			omit(out["source"], "data")
 		}
 	case "input_file":
@@ -206,20 +231,14 @@ func omitMediaBytes(in, out map[string]any) {
 		omit(out["file"], "file_data")
 	}
 	for _, key := range []string{"inlineData", "inline_data"} {
-		if src, ok := in[key].(map[string]any); ok && (isMediaMIME(src["mimeType"]) || isMediaMIME(src["mime_type"])) {
+		if _, ok := in[key].(map[string]any); ok {
 			omit(out[key], "data")
 		}
 	}
 }
 
-func isMediaMIME(v any) bool {
-	s, _ := v.(string)
-	s = strings.ToLower(s)
-	return strings.HasPrefix(s, "image/") || s == "application/pdf"
-}
-
 // jsonValue gives a typed Go value (a struct, typed map or slice) the decoded-JSON shape the media
-// walkers read, so its images and PDFs are found and kept out of policy text like any other input.
+// walkers read, so its inline files are found and kept out of policy text like any other input.
 func jsonValue(v any) any {
 	switch v.(type) {
 	case nil, string, bool, float64, json.Number:
@@ -262,7 +281,12 @@ func mediaAcknowledgment(dec Decision) (string, bool) {
 	if encoded, ok := dec.Detail["intent_metadata_json"].(string); ok {
 		_ = json.Unmarshal([]byte(encoded), &metadata)
 	}
-	// skipped_no_controls: no control at this stage reads attachment content. skipped_oversize: the
-	// controls that do let files over their size limit through uninspected (fail_open).
-	return metadata.Status, metadata.Status == "decoded" || metadata.Status == "skipped_no_controls" || metadata.Status == "skipped_oversize"
+	// skipped_no_controls: no control at this stage reads attachment content. skipped_oversize and
+	// skipped_unsupported: the controls that do let files over their size limit, or of a type PE
+	// does not read, through uninspected (fail_open).
+	switch metadata.Status {
+	case "decoded", "skipped_no_controls", "skipped_oversize", "skipped_unsupported":
+		return metadata.Status, true
+	}
+	return metadata.Status, false
 }
