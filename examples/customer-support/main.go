@@ -278,13 +278,14 @@ func (s *server) chat(w http.ResponseWriter, r *http.Request) {
 
 func inputContents(in chatInput) ([]message.Content, error) {
 	if len(in.Message) > 16000 || len(in.Attachments) > 10 || (strings.TrimSpace(in.Message) == "" && len(in.Attachments) == 0) {
-		return nil, errors.New("Enter a message and use up to 10 images/PDFs.")
+		return nil, errors.New("Enter a message and use up to 10 files.")
 	}
 	out := []message.Content{&message.TextContent{Text: in.Message}}
 	total := 0
 	for _, a := range in.Attachments {
-		if a.MediaType != "image/png" && a.MediaType != "image/jpeg" && a.MediaType != "application/pdf" {
-			return nil, errors.New("Only PNG, JPEG and PDF files are supported.")
+		mediaType := strings.ToLower(strings.TrimSpace(a.MediaType))
+		if mediaType == "" || len(mediaType) > 128 {
+			mediaType = "application/octet-stream"
 		}
 		if len(a.Data) > ((maxBytes+2)/3)*4 {
 			return nil, errors.New("Attachments must total at most 10 MiB.")
@@ -294,7 +295,7 @@ func inputContents(in chatInput) ([]message.Content, error) {
 		if err != nil || len(data) == 0 || total > maxBytes || len(a.Name) > 200 {
 			return nil, errors.New("Invalid attachment or more than 10 MiB total.")
 		}
-		out = append(out, &message.DataContent{Name: a.Name, Data: a.Data, MediaType: a.MediaType})
+		out = append(out, &message.DataContent{Name: a.Name, Data: a.Data, MediaType: mediaType})
 	}
 	return out, nil
 }

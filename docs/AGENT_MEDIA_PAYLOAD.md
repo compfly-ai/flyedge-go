@@ -1,4 +1,4 @@
-# Agent image/PDF inspection
+# Agent attachment inspection
 
 The Go SDK shares the existing Python/endpoint receiver contract:
 `content.attachments` in the signed `/v1/flyedge/check` request. Prism and PE do
@@ -7,9 +7,10 @@ not require another decoding route for this sender.
 The SDK sends every inline file with every check, whatever its type, with the
 type the request declares (lowercased; missing, empty or over 128 characters becomes
 `application/octet-stream`). It never drops a file for its type and has no
-setting of its own. PE reads images and PDFs; other types are sent but not read
-and follow each control's oversized-file handling. Policy Enforcer inspects attachments only when a control that runs at that
-stage has image and PDF processing turned on for the agent; otherwise it answers
+setting of its own. PE reads no file itself: it sends every file to Luna, which
+decides what it can read, and a file Luna cannot read is skipped and never blocks.
+Policy Enforcer inspects attachments only when a control that runs at that stage
+has Attachments turned on for the agent; otherwise it answers
 `skipped_no_controls` and evaluates the text alone.
 
 `WrapRoundTripper` extracts inline provider blocks before the check, for Chat
@@ -41,7 +42,7 @@ are changed.
 `examples/customer-support` reuses the Microsoft Agent Framework Go example with
 OpenAI `gpt-4o-mini`, `lookup_order` and `lookup_return_policy`. The tools use
 fictional records only and perform no writes or external fetches. Its chat page
-accepts PNG/JPEG/PDF, up to 10 attachments and 10 MiB combined per turn. The local
+accepts files of any type, up to 10 attachments and 10 MiB combined per turn. The local
 demo also bounds retained uploads to 10 MiB per conversation, four in-memory
 conversations and one concurrent reply. Start a new chat to release its history.
 Non-streaming replies allow post-model denials to be withheld from the user.
