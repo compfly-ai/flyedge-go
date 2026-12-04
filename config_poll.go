@@ -43,6 +43,7 @@ type SimulationConfig struct {
 // flyedgeConfigResponse is the GET /v1/flyedge/config body. All fields are optional (prism omits
 // them when null).
 type flyedgeConfigResponse struct {
+	InlineModelInspection       bool              `json:"inline_model_inspection"`
 	InvocationReconnectRequests map[string]string `json:"invocation_reconnect_requests,omitempty"`
 	NamespaceID                 string            `json:"namespace_id,omitempty"`
 	Simulation                  *SimulationConfig `json:"simulation,omitempty"`
@@ -303,6 +304,9 @@ func (g *Guard) ResolveModelMode(ctx context.Context) (ModelMode, error) {
 		if preference != "" {
 			mode = preference
 		}
+	}
+	if mode != ModelModeCheck && !cfg.InlineModelInspection {
+		return "", fmt.Errorf("Prism does not advertise inline model inspection; upgrade the server before routing model traffic")
 	}
 	return mode, nil
 }

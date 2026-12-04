@@ -186,7 +186,7 @@ func TestModelModeDefaultsToCheck(t *testing.T) {
 }
 
 func TestResolveModelModeDoesNotChangeSharedGuard(t *testing.T) {
-	fake := &fakeGateway{configBody: []byte(`{"model_mode":"gateway","model_mode_source":"endpoint_agent_override"}`)}
+	fake := &fakeGateway{configBody: []byte(`{"model_mode":"gateway","model_mode_source":"endpoint_agent_override","inline_model_inspection":true}`)}
 	g, err := flyedge.New(flyedge.Config{}, flyedge.WithEnforcer(fake))
 	if err != nil {
 		t.Fatal(err)
@@ -198,6 +198,10 @@ func TestResolveModelModeDoesNotChangeSharedGuard(t *testing.T) {
 	}
 	if g.ModelMode() != flyedge.ModelModeCheck {
 		t.Fatal("request-scoped mode leaked into shared guard")
+	}
+	fake.configBody = []byte(`{"model_mode":"gateway"}`)
+	if _, err := g.ResolveModelMode(context.Background()); err == nil {
+		t.Fatal("old Prism accepted for inline model inspection")
 	}
 	fake.configBody = []byte(`{"model_mode":"unknown"}`)
 	if _, err := g.ResolveModelMode(context.Background()); err == nil {
