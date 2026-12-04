@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"time"
 )
@@ -42,6 +43,7 @@ type SimulationConfig struct {
 // flyedgeConfigResponse is the GET /v1/flyedge/config body. All fields are optional (prism omits
 // them when null).
 type flyedgeConfigResponse struct {
+	InlineModelInspection       bool              `json:"inline_model_inspection"`
 	InvocationReconnectRequests map[string]string `json:"invocation_reconnect_requests,omitempty"`
 	NamespaceID                 string            `json:"namespace_id,omitempty"`
 	Simulation                  *SimulationConfig `json:"simulation,omitempty"`
@@ -274,4 +276,37 @@ func hashSim(s *SimulationConfig) string {
 	b, _ := json.Marshal(s)
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
+}
+
+// ResolveModelMode fetches routing policy for the identity carried by ctx without
+// changing the shared Guard's polled mode. Endpoint proxies use it per agent.
+func (g *Guard) ResolveModelMode(ctx context.Context) (ModelMode, error) {
+	getter, ok := g.enforcer.(signedGetter)
+	if !ok {
+		return "", fmt.Errorf("routing configuration requires a signed config client")
+	}
+	raw, err := getter.GetSigned(ctx, configPath, nil)
+	if err != nil {
+		return "", err
+	}
+	var cfg flyedgeConfigResponse
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return "", err
+	}
+	if cfg.ModelMode == nil || !validModelMode(ModelMode(*cfg.ModelMode)) {
+		return "", fmt.Errorf("routing configuration has no valid model mode")
+	}
+	mode := ModelMode(*cfg.ModelMode)
+	if cfg.ModelModeSource == "org_default" || cfg.ModelModeSource == "fallback" {
+		g.pollMu.RLock()
+		preference := g.modelModePreferenceLocked()
+		g.pollMu.RUnlock()
+		if preference != "" {
+			mode = preference
+		}
+	}
+	if mode != ModelModeCheck && !cfg.InlineModelInspection {
+		return "", fmt.Errorf("Prism does not advertise inline model inspection; upgrade the server before routing model traffic")
+	}
+	return mode, nil
 }
