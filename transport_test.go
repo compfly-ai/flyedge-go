@@ -153,3 +153,11 @@ func TestForwardModelRequestPreservesBodyAndAttestedIdentity(t *testing.T) {
 type transportFunc func(*http.Request) (*http.Response, error)
 
 func (f transportFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestAttachmentTextOmitsNativeToolResultBytes(t *testing.T) {
+	body := `[{"type":"text","text":"keep me"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"aGVsbG8="}}]`
+	text := flyedge.AttachmentText(body)
+	if strings.Contains(text, "aGVsbG8=") || !strings.Contains(text, "keep me") {
+		t.Fatalf("unsafe audit text: %s", text)
+	}
+}
