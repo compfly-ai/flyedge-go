@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"time"
 )
@@ -274,4 +275,34 @@ func hashSim(s *SimulationConfig) string {
 	b, _ := json.Marshal(s)
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
+}
+
+// ResolveModelMode fetches routing policy for the identity carried by ctx without
+// changing the shared Guard's polled mode. Endpoint proxies use it per agent.
+func (g *Guard) ResolveModelMode(ctx context.Context) (ModelMode, error) {
+	getter, ok := g.enforcer.(signedGetter)
+	if !ok {
+		return "", fmt.Errorf("routing configuration requires a signed config client")
+	}
+	raw, err := getter.GetSigned(ctx, configPath, nil)
+	if err != nil {
+		return "", err
+	}
+	var cfg flyedgeConfigResponse
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return "", err
+	}
+	if cfg.ModelMode == nil || !validModelMode(ModelMode(*cfg.ModelMode)) {
+		return "", fmt.Errorf("routing configuration has no valid model mode")
+	}
+	mode := ModelMode(*cfg.ModelMode)
+	if cfg.ModelModeSource == "org_default" || cfg.ModelModeSource == "fallback" {
+		g.pollMu.RLock()
+		preference := g.modelModePreferenceLocked()
+		g.pollMu.RUnlock()
+		if preference != "" {
+			mode = preference
+		}
+	}
+	return mode, nil
 }

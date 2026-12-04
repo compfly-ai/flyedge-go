@@ -184,3 +184,23 @@ func TestModelModeDefaultsToCheck(t *testing.T) {
 		t.Fatal("SimulationActive should be false with no poll")
 	}
 }
+
+func TestResolveModelModeDoesNotChangeSharedGuard(t *testing.T) {
+	fake := &fakeGateway{configBody: []byte(`{"model_mode":"gateway","model_mode_source":"endpoint_agent_override"}`)}
+	g, err := flyedge.New(flyedge.Config{}, flyedge.WithEnforcer(fake))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Close()
+	mode, err := g.ResolveModelMode(context.Background())
+	if err != nil || mode != flyedge.ModelModeGateway {
+		t.Fatalf("mode=%s err=%v", mode, err)
+	}
+	if g.ModelMode() != flyedge.ModelModeCheck {
+		t.Fatal("request-scoped mode leaked into shared guard")
+	}
+	fake.configBody = []byte(`{"model_mode":"unknown"}`)
+	if _, err := g.ResolveModelMode(context.Background()); err == nil {
+		t.Fatal("invalid routing config accepted")
+	}
+}

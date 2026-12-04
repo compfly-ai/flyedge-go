@@ -125,3 +125,31 @@ func TestWrapPassesThroughUnknownHosts(t *testing.T) {
 	}
 	_ = json.RawMessage(nil)
 }
+
+func TestForwardModelRequestPreservesBodyAndAttestedIdentity(t *testing.T) {
+	g, err := flyedge.New(flyedge.Config{APIURL: "https://prism.example"}, flyedge.WithEnforcer(&recordingEnforcer{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Close()
+	body := `{"model":"example","messages":[{"role":"user","content":"hi"}]}`
+	req, _ := http.NewRequest("POST", "https://api.anthropic.com/v1/messages", strings.NewReader(body))
+	req = req.WithContext(flyedge.ContextWithAgentIdentity(req.Context(), "session", "urn:flyedge:claude-code"))
+	req.Header.Set("X-CompFly-Agent-Urn", "urn:flyedge:forged")
+	base := transportFunc(func(r *http.Request) (*http.Response, error) {
+		got, _ := io.ReadAll(r.Body)
+		if string(got) != body || r.URL.String() != "https://prism.example/v1/proxy" || r.Header.Get("X-Destination") != "https://api.anthropic.com/v1/messages" || r.Header.Get("X-CompFly-Agent-Urn") != "urn:flyedge:claude-code" {
+			t.Fatalf("unexpected forwarded request: %v %s", r, string(got))
+		}
+		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("ok"))}, nil
+	})
+	resp, err := g.ForwardModelRequest(req, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+}
+
+type transportFunc func(*http.Request) (*http.Response, error)
+
+func (f transportFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

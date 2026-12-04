@@ -8,6 +8,8 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"github.com/compfly-ai/flyedge-go/enforce"
 	"io"
 	"net/http"
 	"net/url"
@@ -35,6 +37,30 @@ func (g *Guard) WrapRoundTripper(base http.RoundTripper, opts ...WrapOption) htt
 		o(rt)
 	}
 	return rt
+}
+
+// ForwardModelRequest sends a provider request through Prism's inline policy path.
+// Routing policy must be resolved before selecting this path. It does not perform
+// an additional out-of-band check and preserves the provider's streaming response.
+func (g *Guard) ForwardModelRequest(req *http.Request, base http.RoundTripper) (*http.Response, error) {
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	clone := req.Clone(req.Context())
+	if clone.Body == nil {
+		return nil, fmt.Errorf("model request body is required")
+	}
+	body, err := io.ReadAll(io.LimitReader(clone.Body, (40<<20)+1))
+	_ = clone.Body.Close()
+	if err != nil {
+		return nil, err
+	}
+	if len(body) > 40<<20 {
+		return nil, fmt.Errorf("model request exceeds 40 MiB")
+	}
+	clone.Body = io.NopCloser(bytes.NewReader(body))
+	clone.ContentLength = int64(len(body))
+	return (&guardRoundTripper{guard: g, base: base}).proxyForward(clone, body)
 }
 
 // configInjectRewrite inserts an adversarial system message into an LLM request body. It is
@@ -148,7 +174,7 @@ func (t *guardRoundTripper) RoundTrip(req *http.Request) (*http.Response, error)
 		attachments = ExtractAttachments(structured)
 	}
 	proxy := t.guard.ModelMode() != ModelModeCheck
-	if proxy && len(attachments) == 0 {
+	if proxy {
 		return t.proxyForward(req, body)
 	}
 
@@ -168,10 +194,6 @@ func (t *guardRoundTripper) RoundTrip(req *http.Request) (*http.Response, error)
 	if err != nil {
 		return nil, err // Deny/*DenyError → the SDK call fails; provider not contacted
 	}
-	if proxy {
-		return t.proxyForward(req, body)
-	}
-
 	resp, rerr := t.roundTripModel(req, model)
 	if rerr != nil || !t.checkResponse || resp == nil {
 		return resp, rerr
@@ -255,6 +277,10 @@ func (t *guardRoundTripper) proxyForward(req *http.Request, body []byte) (*http.
 	req.Host = prismURL.Host
 	req.Header.Set("X-Destination", dest)
 	req.Header.Set("X-CompFly-Stage", string(StagePreLLM))
+	for key, value := range enforce.IdentityHeaders(req.Context()) {
+		req.Header.Set(key, value)
+	}
+
 	t.guard.pollMu.RLock()
 	preference := t.guard.modelModePreferenceLocked()
 	t.guard.pollMu.RUnlock()
