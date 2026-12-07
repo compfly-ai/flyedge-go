@@ -58,26 +58,36 @@ func (t *guardRoundTripper) roundTripResponses(req *http.Request) (*http.Respons
 	req.ContentLength = int64(len(raw))
 	requestBody := raw
 	req.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(requestBody)), nil }
+	model, _ := body["model"].(string)
+	session := t.resolveSession(req)
+	check := func(ctx context.Context, stage Stage, content Content, metadata map[string]any) error {
+		_, err := t.guard.Check(ctx, CheckRequest{
+			RequestID: "req-" + randHex(), SessionID: session, Stage: stage,
+			ComponentType: "LLM", ComponentName: req.URL.Host, MethodName: "http",
+			Provider: "openai", Content: content,
+			Operation: Operation{Type: "responses", ModelID: model}, Metadata: metadata,
+		})
+		return err
+	}
+	prompt := Content{Full: responsesPrompt(body)}
+	if !t.guard.noAttachments {
+		prompt.Attachments = ExtractAttachments(body["input"])
+	}
 	// Prism owns the model gates in proxy/gateway mode. Requires the paired
-	// Responses-capable Prism deployment; no duplicate out-of-band checks.
+	// Responses-capable Prism deployment. Prism does not read attachments, so
+	// files get this SDK pre-LLM check first, as Chat Completions does.
 	if t.guard.ModelMode() != ModelModeCheck {
+		if len(prompt.Attachments) > 0 {
+			if err := check(req.Context(), StagePreLLM, prompt, map[string]any{"context_partial": partial}); err != nil {
+				return nil, err
+			}
+		}
 		for key, value := range enforce.IdentityHeaders(req.Context()) {
 			req.Header.Set(key, value)
 		}
 		return t.proxyForward(req, raw)
 	}
-	model, _ := body["model"].(string)
-	session := t.resolveSession(req)
-	check := func(ctx context.Context, stage Stage, text string, metadata map[string]any) error {
-		_, err := t.guard.Check(ctx, CheckRequest{
-			RequestID: "req-" + randHex(), SessionID: session, Stage: stage,
-			ComponentType: "LLM", ComponentName: req.URL.Host, MethodName: "http",
-			Provider: "openai", Content: Content{Full: text},
-			Operation: Operation{Type: "responses", ModelID: model}, Metadata: metadata,
-		})
-		return err
-	}
-	if err := check(req.Context(), StagePreLLM, responsesPrompt(body), map[string]any{"context_partial": partial}); err != nil {
+	if err := check(req.Context(), StagePreLLM, prompt, map[string]any{"context_partial": partial}); err != nil {
 		return nil, err
 	}
 	resp, err := t.roundTripModel(req, model)
@@ -97,7 +107,7 @@ func (t *guardRoundTripper) roundTripResponses(req *http.Request) (*http.Respons
 		ctx := WithVerdictRelay(context.WithoutCancel(req.Context()), "stream_delivered")
 		resp.Body = &responsesMonitor{inner: resp.Body, done: func(raw []byte, truncated, interrupted bool) {
 			text, incomplete := responsesSSE(raw)
-			_ = check(ctx, StagePostLLM, text, map[string]any{"context_partial": partial,
+			_ = check(ctx, StagePostLLM, Content{Full: text}, map[string]any{"context_partial": partial,
 				"verdict_relay": "stream_delivered", "capture_truncated": truncated, "capture_incomplete": interrupted || incomplete})
 		}}
 		return resp, nil
@@ -111,7 +121,7 @@ func (t *guardRoundTripper) roundTripResponses(req *http.Request) (*http.Respons
 	if err != nil {
 		return nil, err
 	}
-	if err := check(req.Context(), StagePostLLM, text, map[string]any{"context_partial": partial,
+	if err := check(req.Context(), StagePostLLM, Content{Full: text}, map[string]any{"context_partial": partial,
 		"verdict_relay": "relayed", "capture_incomplete": incomplete, "capture_truncated": false}); err != nil {
 		return nil, err
 	}
@@ -156,7 +166,7 @@ func responsesPrompt(body map[string]any) string {
 		parts = append(parts, instructions)
 	}
 	if input := body["input"]; input != nil {
-		parts = append(parts, jsonString(visibleResponsesItem(input)))
+		parts = append(parts, jsonString(policyValue(visibleResponsesItem(input), 0)))
 	}
 	return strings.Join(parts, "\n")
 }

@@ -4,18 +4,22 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"regexp"
 	"strings"
 )
 
-const mediaTransportLimit = 16 << 20
+// Prism and PE accept a 40 MiB check and PE keeps 1 MiB of it for the rest of the request.
+// 25 MiB of files is about 33.3 MiB as base64.
+const mediaTransportLimit = (40 << 20) - (1 << 20)
+const maxAttachments = 10
 
-var mediaURLPattern = regexp.MustCompile(`(?i)data:(?:image/[\w.+-]+|application/pdf);base64,[A-Za-z0-9+/=\r\n\t ]+`)
-var mediaMIMEPattern = regexp.MustCompile(`(?i)["'](?:media_type|mime_type|mimeType)["']\s*:\s*["'](?:image/[^"']+|application/pdf)["']`)
+var mediaURLPattern = regexp.MustCompile(`(?i)data:[^;,\s"']*(?:;[^;,\s"']*)*;base64,[A-Za-z0-9+/=\r\n\t ]+`)
+var mediaMIMEPattern = regexp.MustCompile(`(?i)["'](?:media_type|mime_type|mimeType)["']\s*:\s*["']([^"']*)["']`)
 var mediaFieldPattern = regexp.MustCompile(`(["'](?:data|base64|file_data)["']\s*:\s*)["'][A-Za-z0-9+/=\r\n\t ]+["']`)
 
 func mediaAuditText(text string) string {
-	// JSON is scrubbed by structure, so only image and PDF bytes go; other fields named data stay.
+	// JSON is scrubbed by structure, so only inline file bytes go; other fields named data stay.
 	if t := strings.TrimSpace(text); strings.HasPrefix(t, "{") || strings.HasPrefix(t, "[") {
 		dec := json.NewDecoder(strings.NewReader(t))
 		dec.UseNumber()
@@ -30,10 +34,61 @@ func mediaAuditText(text string) string {
 		}
 	}
 	text = mediaURLPattern.ReplaceAllString(text, "[inline media omitted]")
-	if mediaMIMEPattern.MatchString(text) {
-		text = mediaFieldPattern.ReplaceAllString(text, `${1}"[inline media omitted]"`)
+	for _, m := range mediaMIMEPattern.FindAllStringSubmatch(text, -1) {
+		// Anthropic text sources declare text/plain and carry readable text, not file bytes.
+		if !strings.EqualFold(m[1], "text/plain") {
+			return mediaFieldPattern.ReplaceAllString(text, `${1}"[inline media omitted]"`)
+		}
 	}
 	return text
+}
+
+// attachmentType keeps the declared type of every file. PE inspects images and PDFs and applies
+// each control's oversize action to the rest, so the SDK never drops a file for its type.
+func attachmentType(mime string) string {
+	mime, _, _ = strings.Cut(mime, ";")
+	mime = strings.ToLower(strings.TrimSpace(mime))
+	if mime == "" || len(mime) > 128 {
+		return "application/octet-stream"
+	}
+	return mime
+}
+
+// inlineSource reports whether an Anthropic-style source carries file bytes. A text, URL or file
+// source is policy text or a reference, not an attachment.
+func inlineSource(src map[string]any) bool {
+	if typ, ok := src["type"].(string); ok {
+		return typ == "base64"
+	}
+	_, declared := src["media_type"].(string)
+	return declared
+}
+
+// fileMIME reads the type a LangChain-style file block declares under any of its aliases.
+func fileMIME(block map[string]any) string {
+	for _, key := range []string{"mime_type", "mimeType", "mediaType"} {
+		if mime, ok := block[key].(string); ok {
+			return mime
+		}
+	}
+	return ""
+}
+
+// encodedFile accepts only a base64 shape, so ordinary text in a file-shaped field stays text.
+func encodedFile(data string) bool {
+	symbols, padding := 0, 0
+	for i := 0; i < len(data); i++ {
+		switch c := data[i]; {
+		case c == '=' && padding < 2:
+			padding++
+		case padding == 0 && (c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '+' || c == '/'):
+			symbols++
+		default:
+			return false
+		}
+	}
+	n := symbols + padding
+	return symbols > 0 && n%4 != 1 && (padding == 0 || n%4 == 0)
 }
 
 // ExtractAttachments normalizes recognized inline provider content, without URL fetches or file reads.
@@ -41,32 +96,49 @@ func mediaAuditText(text string) string {
 func ExtractAttachments(value any) []Attachment {
 	var items []Attachment
 	nodes, size := 0, 0
-	incomplete, oversize := false, false
+	incomplete, overCount := false, false
 	add := func(mime, data string) {
-		if len(mime) > 128 {
-			mime = "unresolved"
+		if mime != "unresolved" {
+			mime = attachmentType(mime)
 		}
-		size += len(data) + len(mime) + 100
-		if size > mediaTransportLimit {
-			oversize = true
+		if len(items) >= maxAttachments {
+			overCount = true
 			return
 		}
-		items = append(items, Attachment{ID: fmt.Sprintf("attachment-%d", len(items)+1), MediaType: mime, DataBase64: data})
+		id := fmt.Sprintf("attachment-%d", len(items)+1)
+		if size+len(data)+len(mime)+100 > mediaTransportLimit {
+			// A file that does not fit goes as its own size, so PE still applies each control's
+			// limit and oversize action to it; the files that fit keep their bytes.
+			size += len(mime) + 100
+			items = append(items, Attachment{ID: id, MediaType: mime, Oversize: map[string]any{"scope": "file", "observed_bytes": decodedSize(data)}})
+			return
+		}
+		size += len(data) + len(mime) + 100
+		items = append(items, Attachment{ID: id, MediaType: mime, DataBase64: data})
 	}
 	url := func(value any) {
 		if m, ok := value.(map[string]any); ok {
 			value = m["url"]
 		}
 		s, _ := value.(string)
-		if at := strings.Index(s, ";base64,"); strings.HasPrefix(s, "data:") && at > 5 && at < 150 {
+		// A comma ends a data URL header, so ";base64," after one is inside the payload.
+		if at := strings.Index(s, ";base64,"); strings.HasPrefix(s, "data:") && at >= 5 && !strings.Contains(s[:at], ",") {
 			add(s[5:at], s[at+8:])
 			return
 		}
 		add("unresolved", "")
 	}
+	// OpenAI file_data is normally a data URL; raw base64 there is still a file of unknown type.
+	fileData := func(value any) {
+		if s, ok := value.(string); ok && encodedFile(s) {
+			add("", s)
+			return
+		}
+		url(value)
+	}
 	var walk func(any, int)
 	walk = func(v any, depth int) {
-		if oversize {
+		if overCount {
 			return
 		}
 		nodes++
@@ -86,23 +158,27 @@ func ExtractAttachments(value any) []Attachment {
 				url(x["image_url"])
 				return
 			case "input_file":
-				url(x["file_data"])
+				fileData(x["file_data"])
 				return
 			case "file":
 				if f, ok := x["file"].(map[string]any); ok {
-					url(f["file_data"])
+					fileData(f["file_data"])
+				} else if data, ok := x["base64"].(string); ok && encodedFile(data) {
+					add(fileMIME(x), data)
 				} else {
 					add("unresolved", "")
 				}
 				return
 			case "image", "document":
 				if src, ok := x["source"].(map[string]any); ok {
-					if src["type"] != "base64" && !isMediaMIME(src["media_type"]) {
-						return // a text document is policy text, not an attachment
+					if !inlineSource(src) {
+						return
 					}
 					mime, _ := src["media_type"].(string)
 					data, _ := src["data"].(string)
 					add(mime, data)
+				} else if data, ok := x["base64"].(string); ok && encodedFile(data) {
+					add(fileMIME(x), data)
 				} else if x["type"] == "image" {
 					add("unresolved", "")
 				}
@@ -125,13 +201,25 @@ func ExtractAttachments(value any) []Attachment {
 		}
 	}
 	walk(value, 0)
-	if oversize {
-		return []Attachment{{ID: "provider-request", MediaType: "unresolved", Oversize: map[string]any{"scope": "provider_request", "encoded_bytes": size}}}
+	if overCount {
+		return []Attachment{{ID: "attachment-count", MediaType: "unresolved", Oversize: map[string]any{"scope": "attachment_count", "observed_attachments": len(items) + 1, "limit_attachments": maxAttachments}}}
 	}
 	if incomplete {
 		items = append(items, Attachment{ID: "incomplete", MediaType: "unresolved"})
 	}
 	return items
+}
+
+func decodedSize(data string) int {
+	symbols := 0
+	for i := 0; i < len(data); i++ {
+		switch data[i] {
+		case '=', '\r', '\n', '\t', ' ':
+		default:
+			symbols++
+		}
+	}
+	return symbols * 3 / 4
 }
 
 // policyValue creates a text-only inspection view; original provider/tool objects remain untouched.
@@ -160,7 +248,7 @@ func policyValue(v any, depth int) any {
 	}
 }
 
-// omitMediaBytes replaces only the bytes of a recognized image or PDF block in out, the policy copy of
+// omitMediaBytes replaces only the bytes of a recognized inline file block in out, the policy copy of
 // in. Its text, references and sibling fields stay visible to policy; a text document is left whole.
 // Data URIs in strings are already removed by mediaAuditText.
 func omitMediaBytes(in, out map[string]any) {
@@ -174,7 +262,7 @@ func omitMediaBytes(in, out map[string]any) {
 	}
 	switch in["type"] {
 	case "image", "document":
-		if src, ok := in["source"].(map[string]any); ok && (src["type"] == "base64" || isMediaMIME(src["media_type"])) {
+		if src, ok := in["source"].(map[string]any); ok && inlineSource(src) {
 			omit(out["source"], "data")
 		}
 	case "input_file":
@@ -182,21 +270,21 @@ func omitMediaBytes(in, out map[string]any) {
 	case "file":
 		omit(out["file"], "file_data")
 	}
+	switch in["type"] {
+	case "image", "document", "file":
+		if data, ok := in["base64"].(string); ok && encodedFile(data) {
+			omit(out, "base64")
+		}
+	}
 	for _, key := range []string{"inlineData", "inline_data"} {
-		if src, ok := in[key].(map[string]any); ok && (isMediaMIME(src["mimeType"]) || isMediaMIME(src["mime_type"])) {
+		if _, ok := in[key].(map[string]any); ok {
 			omit(out[key], "data")
 		}
 	}
 }
 
-func isMediaMIME(v any) bool {
-	s, _ := v.(string)
-	s = strings.ToLower(s)
-	return strings.HasPrefix(s, "image/") || s == "application/pdf"
-}
-
 // jsonValue gives a typed Go value (a struct, typed map or slice) the decoded-JSON shape the media
-// walkers read, so its images and PDFs are found and kept out of policy text like any other input.
+// walkers read, so its inline files are found and kept out of policy text like any other input.
 func jsonValue(v any) any {
 	switch v.(type) {
 	case nil, string, bool, float64, json.Number:
@@ -219,36 +307,37 @@ func jsonValue(v any) any {
 
 func (g *Guard) mediaContent(value any) Content {
 	value = jsonValue(value)
-	// Permission precedes normalization, hashing and attachment forwarding.
-	var attachments []Attachment
-	if g.NontextPayloadAllowed() {
-		if encoded, ok := value.(string); ok && len(encoded) <= mediaTransportLimit {
-			var decoded any
-			if json.Unmarshal([]byte(encoded), &decoded) == nil {
-				value = decoded
-			}
+	// Parse serialized JSON at any size, as the text scrubber does, so an oversized file
+	// still reaches PE as a size marker instead of disappearing with the scrubbed bytes.
+	if encoded, ok := value.(string); ok {
+		// UseNumber, as jsonValue does, so an ID above 2^53 is not rounded in the policy text.
+		dec := json.NewDecoder(strings.NewReader(encoded))
+		dec.UseNumber()
+		var decoded, rest any
+		if dec.Decode(&decoded) == nil && dec.Decode(&rest) == io.EOF {
+			value = decoded
 		}
-		attachments = ExtractAttachments(value)
 	}
-	return Content{Full: jsonString(policyValue(value, 0)), Attachments: attachments}
+	content := Content{Full: jsonString(policyValue(value, 0))}
+	if !g.noAttachments {
+		content.Attachments = ExtractAttachments(value)
+	}
+	return content
 }
 
 func mediaAcknowledgment(dec Decision) (string, bool) {
 	var metadata struct {
-		Status     string `json:"nontext_status"`
-		Evaluation string `json:"evaluation_status"`
+		Status string `json:"nontext_status"`
 	}
 	if encoded, ok := dec.Detail["intent_metadata_json"].(string); ok {
 		_ = json.Unmarshal([]byte(encoded), &metadata)
 	}
-	return metadata.Status, metadata.Status == "decoded" || (metadata.Status == "skipped_oversize" && metadata.Evaluation == "skipped" && dec.Reason == "nontext_oversize_skipped")
-}
-
-// Technical media decisions are availability failures, not control denials.
-func mediaInspectionUnavailable(dec Decision) bool {
-	if dec.Reason == "nontext_uninspected" || dec.Reason == "nontext_limit_exceeded" || string(dec.Action) == "indeterminate" {
-		return true
+	// skipped_no_controls: no control at this stage reads attachment content. skipped_oversize and
+	// skipped_unsupported: the controls that do let files over their size limit, or of a type PE
+	// does not read, through uninspected (fail_open).
+	switch metadata.Status {
+	case "decoded", "skipped_no_controls", "skipped_oversize", "skipped_unsupported":
+		return metadata.Status, true
 	}
-	_, confirmed := mediaAcknowledgment(dec)
-	return dec.Action != ActionDeny && !confirmed
+	return metadata.Status, false
 }
