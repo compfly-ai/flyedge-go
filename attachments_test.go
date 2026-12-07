@@ -2,6 +2,7 @@ package flyedge
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -552,5 +553,32 @@ func TestFileBlocksWithoutADataURLKeepTheirBytes(t *testing.T) {
 	}
 	if items := ExtractAttachments(map[string]any{"type": "file", "base64": "policy-restricted text"}); len(items) != 1 || items[0].MediaType != "unresolved" || items[0].DataBase64 != "" {
 		t.Fatalf("ordinary text sent as file bytes: %v", items)
+	}
+}
+
+// Tool arguments may arrive as a Go value or as serialized JSON. Past the parse budget the
+// serialized form used to lose its file entirely, so PE could not apply the oversize rule.
+func TestOversizedToolFileGetsSameMarkerAsValueOrSerializedJSON(t *testing.T) {
+	data := base64.StdEncoding.EncodeToString(make([]byte, 30<<20))
+	args := map[string]any{"content": []any{map[string]any{
+		"type": "image_url", "image_url": map[string]any{"url": "data:image/png;base64," + data}}}}
+	raw, _ := json.Marshal(args)
+	for name, value := range map[string]any{"value": args, "serialized": string(raw)} {
+		t.Run(name, func(t *testing.T) {
+			rec := &mediaChecker{decision: Decision{Action: ActionDeny, Reason: "nontext_limit_exceeded"}}
+			g := mediaGuard(t, rec, FailClosed)
+			dec, err := g.CheckToolCall(context.Background(), "s", "upload", value)
+			if err == nil || dec.Action != ActionDeny {
+				t.Fatalf("want deny, got %v %v", dec.Action, err)
+			}
+			c := rec.requests[0].Content
+			if strings.Contains(c.Full, data[:64]) {
+				t.Fatal("file bytes leaked into policy text")
+			}
+			if len(c.Attachments) != 1 || c.Attachments[0].MediaType != "image/png" ||
+				c.Attachments[0].Oversize["observed_bytes"] != decodedSize(data) {
+				t.Fatalf("want one image/png oversize marker, got %+v", c.Attachments)
+			}
+		})
 	}
 }

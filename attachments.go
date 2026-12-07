@@ -306,7 +306,9 @@ func jsonValue(v any) any {
 
 func (g *Guard) mediaContent(value any) Content {
 	value = jsonValue(value)
-	if encoded, ok := value.(string); ok && len(encoded) <= mediaTransportLimit {
+	// Parse serialized JSON at any size, as the text scrubber does, so an oversized file
+	// still reaches PE as a size marker instead of disappearing with the scrubbed bytes.
+	if encoded, ok := value.(string); ok {
 		var decoded any
 		if json.Unmarshal([]byte(encoded), &decoded) == nil {
 			value = decoded
