@@ -582,3 +582,20 @@ func TestOversizedToolFileGetsSameMarkerAsValueOrSerializedJSON(t *testing.T) {
 		})
 	}
 }
+
+func TestSerializedToolArgsKeepLargeNumbersExact(t *testing.T) {
+	const id = "9007199254740993" // above 2^53, so a float64 would round it
+	raw := `{"record_id":` + id + `,"content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}}]}`
+	rec := &mediaChecker{decision: Decision{Action: ActionAllow, Detail: map[string]any{"intent_metadata_json": `{"nontext_status":"decoded"}`}}}
+	g := mediaGuard(t, rec, FailClosed)
+	if _, err := g.CheckToolCall(context.Background(), "s", "upload", raw); err != nil {
+		t.Fatal(err)
+	}
+	c := rec.requests[0].Content
+	if !strings.Contains(c.Full, `"record_id":`+id) {
+		t.Fatalf("policy text lost the exact id: %s", c.Full)
+	}
+	if len(c.Attachments) != 1 {
+		t.Fatalf("want the file as an attachment, got %d", len(c.Attachments))
+	}
+}

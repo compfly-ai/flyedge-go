@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"regexp"
 	"strings"
 )
@@ -309,8 +310,11 @@ func (g *Guard) mediaContent(value any) Content {
 	// Parse serialized JSON at any size, as the text scrubber does, so an oversized file
 	// still reaches PE as a size marker instead of disappearing with the scrubbed bytes.
 	if encoded, ok := value.(string); ok {
-		var decoded any
-		if json.Unmarshal([]byte(encoded), &decoded) == nil {
+		// UseNumber, as jsonValue does, so an ID above 2^53 is not rounded in the policy text.
+		dec := json.NewDecoder(strings.NewReader(encoded))
+		dec.UseNumber()
+		var decoded, rest any
+		if dec.Decode(&decoded) == nil && dec.Decode(&rest) == io.EOF {
 			value = decoded
 		}
 	}
