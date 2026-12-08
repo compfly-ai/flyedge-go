@@ -5,6 +5,7 @@ package flyedge
 
 import (
 	"encoding/json"
+	"os"
 	"testing"
 )
 
@@ -114,5 +115,35 @@ func TestBuildManifestSkills(t *testing.T) {
 	_ = json.Unmarshal(nb, &caps)
 	if _, present := caps.Capabilities["skills"]; present {
 		t.Error("skills key must be omitted when the agent declares none")
+	}
+}
+
+// testdata/deployment_platforms.json is a copy of flyedge's conformance/deployment_platforms.json;
+// keep them identical so both SDKs report the same platform values.
+func TestDetectEnvironment(t *testing.T) {
+	b, err := os.ReadFile("testdata/deployment_platforms.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases []struct {
+		Name      string            `json:"name"`
+		Env       map[string]string `json:"env"`
+		Dockerenv bool              `json:"dockerenv"`
+		Platform  string            `json:"platform"`
+		Region    string            `json:"region"`
+	}
+	if err := json.Unmarshal(b, &cases); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range cases {
+		t.Run(c.Name, func(t *testing.T) {
+			e := detectEnvironment(func(k string) string { return c.Env[k] }, c.Dockerenv)
+			if e.Deployment != c.Platform {
+				t.Errorf("deployment = %q, want %q", e.Deployment, c.Platform)
+			}
+			if e.Region != c.Region {
+				t.Errorf("region = %q, want %q", e.Region, c.Region)
+			}
+		})
 	}
 }

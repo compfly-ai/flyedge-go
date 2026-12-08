@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -42,11 +43,13 @@ type SkillInfo struct {
 // models/skills it uses. The platform uses this for presence + manifest-seeded behavioral
 // baselines.
 type ManifestInfo struct {
-	Framework   string      // e.g. "langchaingo", "anthropic-sdk-go"
-	Tools       []string    // tool names the agent can call
-	Models      []string    // model ids the agent uses
-	Skills      []SkillInfo // Anthropic Agent Skills available to the agent (frontmatter only)
-	Environment string      // dev|staging|prod
+	Framework string      // e.g. "langchaingo", "anthropic-sdk-go"
+	Tools     []string    // tool names the agent can call
+	Models    []string    // model ids the agent uses
+	Skills    []SkillInfo // Anthropic Agent Skills available to the agent (frontmatter only)
+	// Environment is unused: still accepted so existing callers compile. The manifest's environment
+	// block is detected deployment info, and dev/staging/prod is set on invocation options instead.
+	Environment string
 
 	// Enterprise is an optional enterprise-identity block (provider, tenantId, roles, groups,
 	// scopes, issuer, …). prism stores it on the agent (pass-through) for enterprise governance.
@@ -175,8 +178,64 @@ type modelCapability struct {
 	ModelID  string `json:"model_id"`
 }
 
+// environmentInfo is where the agent runs, in prism's EnvironmentInfo shape.
 type environmentInfo struct {
-	Name string `json:"name"`
+	Deployment string `json:"deployment,omitempty"`
+	Region     string `json:"region,omitempty"`
+	Hostname   string `json:"hostname,omitempty"`
+}
+
+// processEnvironment detects the platform this process runs on.
+func processEnvironment() *environmentInfo {
+	_, err := os.Stat("/.dockerenv")
+	return detectEnvironment(os.Getenv, err == nil)
+}
+
+// detectEnvironment reads deployment platform, region, and host from well-known platform env vars.
+// Keep the order and values in step with flyedge (testdata/deployment_platforms.json).
+func detectEnvironment(getenv func(string) string, dockerenv bool) *environmentInfo {
+	set := func(k string) bool { return getenv(k) != "" }
+	// Managed platforms first: some also set the generic signals checked last
+	// (Container Apps may set KUBERNETES_SERVICE_HOST, Functions sets WEBSITE_SITE_NAME).
+	var deployment string
+	switch {
+	case set("AWS_LAMBDA_FUNCTION_NAME"):
+		deployment = "aws_lambda"
+	case set("ECS_CONTAINER_METADATA_URI_V4") || set("ECS_CONTAINER_METADATA_URI"):
+		deployment = "aws_ecs"
+	case set("K_SERVICE") && set("FUNCTION_TARGET"):
+		deployment = "cloud_run_functions"
+	case set("K_SERVICE"):
+		deployment = "cloud_run"
+	case set("CLOUD_RUN_JOB"):
+		deployment = "cloud_run_job"
+	case set("FUNCTIONS_WORKER_RUNTIME"):
+		deployment = "azure_functions"
+	case set("CONTAINER_APP_NAME"):
+		deployment = "azure_container_apps"
+	case set("WEBSITE_SITE_NAME"):
+		deployment = "azure_app_service"
+	case set("VERCEL"):
+		deployment = "vercel"
+	case set("KUBERNETES_SERVICE_HOST"):
+		deployment = "kubernetes"
+	case dockerenv:
+		deployment = "docker"
+	}
+	// Only alongside a platform: developer shells often export AWS_REGION/AWS_DEFAULT_REGION.
+	var region string
+	if deployment != "" {
+		for _, k := range []string{"AWS_REGION", "AWS_DEFAULT_REGION", "REGION_NAME", "VERCEL_REGION"} {
+			if region = getenv(k); region != "" {
+				break
+			}
+		}
+	}
+	hostname := getenv("HOSTNAME")
+	if hostname == "" {
+		hostname, _ = os.Hostname()
+	}
+	return &environmentInfo{Deployment: deployment, Region: region, Hostname: hostname}
 }
 
 func buildManifest(info ManifestInfo) agentManifest {
@@ -205,9 +264,7 @@ func buildManifest(info ManifestInfo) agentManifest {
 		SDKVersion:   sdkVersion,
 		Framework:    frameworkInfo{Name: fw, Version: sdkVersion},
 		Capabilities: caps,
-	}
-	if info.Environment != "" {
-		m.Environment = &environmentInfo{Name: info.Environment}
+		Environment:  processEnvironment(),
 	}
 	// Enterprise identity is pass-through metadata; it is deliberately excluded from manifestHash
 	// (below) so rotating an enterprise token does not trigger a manifest-drift refresh.
