@@ -73,15 +73,8 @@ func (t *guardRoundTripper) roundTripResponses(req *http.Request) (*http.Respons
 	if !t.guard.noAttachments {
 		prompt.Attachments = ExtractAttachments(body["input"])
 	}
-	// Prism owns the model gates in proxy/gateway mode. Requires the paired
-	// Responses-capable Prism deployment. Prism does not read attachments, so
-	// files get this SDK pre-LLM check first, as Chat Completions does.
+	// Prism owns model inspection in proxy modes, including inline attachments.
 	if t.guard.ModelMode() != ModelModeCheck {
-		if len(prompt.Attachments) > 0 {
-			if err := check(req.Context(), StagePreLLM, prompt, map[string]any{"context_partial": partial}); err != nil {
-				return nil, err
-			}
-		}
 		for key, value := range enforce.IdentityHeaders(req.Context()) {
 			req.Header.Set(key, value)
 		}
