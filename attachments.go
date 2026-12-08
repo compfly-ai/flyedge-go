@@ -305,6 +305,19 @@ func jsonValue(v any) any {
 	return out
 }
 
+// AttachmentText returns the policy/audit text view with inline file bytes omitted.
+// It accepts structured values or JSON-encoded tool results; it never fetches files.
+func AttachmentText(value any) string {
+	value = jsonValue(value)
+	if encoded, ok := value.(string); ok && len(encoded) <= mediaTransportLimit {
+		var decoded any
+		if json.Unmarshal([]byte(encoded), &decoded) == nil {
+			value = decoded
+		}
+	}
+	return jsonString(policyValue(value, 0))
+}
+
 func (g *Guard) mediaContent(value any) Content {
 	value = jsonValue(value)
 	// Parse serialized JSON at any size, as the text scrubber does, so an oversized file

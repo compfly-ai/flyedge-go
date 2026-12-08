@@ -428,36 +428,24 @@ type responsesRoundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f responsesRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-// Prism does not read attachments, so proxied Responses with files get the same
-// SDK pre-LLM check Chat Completions does; the provider body is unchanged.
-func TestResponsesProxyModesCheckAttachmentsBeforeForwarding(t *testing.T) {
+// Prism owns the model check; the SDK preserves attachments in the forwarded body.
+func TestResponsesProxyModesLeaveAttachmentsInline(t *testing.T) {
 	const body = `{"model":"gpt-4o-mini","input":[{"role":"user","content":[{"type":"input_text","text":"Read this"},{"type":"input_image","image_url":"data:image/png;base64,c3ludGhldGlj"}]}]}`
 	for _, mode := range []ModelMode{ModelModePassthrough, ModelModeGateway} {
 		t.Run(string(mode), func(t *testing.T) {
-			rec := &mediaChecker{decision: Decision{Action: ActionAllow, Detail: map[string]any{"intent_metadata_json": `{"nontext_status":"decoded"}`}}}
+			rec := &mediaChecker{decision: Decision{Action: ActionDeny}}
 			g := mediaGuard(t, rec, FailClosed)
 			g.modelMode = mode
 			g.modelModeSource = "org_default"
 			base := &mediaProvider{}
 			req, _ := http.NewRequest("POST", "https://api.openai.com/v1/responses", strings.NewReader(body))
-			if _, err := g.WrapRoundTripper(base).RoundTrip(req); err != nil {
+			resp, err := g.WrapRoundTripper(base).RoundTrip(req)
+			if err != nil {
 				t.Fatal(err)
 			}
-			if base.body != body || base.calls != 1 {
-				t.Fatalf("provider calls=%d, body changed=%v", base.calls, base.body != body)
-			}
-			if len(rec.requests) != 1 || rec.requests[0].Stage != StagePreLLM || len(rec.requests[0].Content.Attachments) != 1 {
-				t.Fatalf("checks=%d, want one pre_llm check with the image", len(rec.requests))
-			}
-			if strings.Contains(rec.requests[0].Content.Full, "c3ludGhldGlj") {
-				t.Fatal("file bytes leaked into policy text")
-			}
-
-			rec.decision = Decision{Action: ActionDeny}
-			base.calls = 0
-			req, _ = http.NewRequest("POST", "https://api.openai.com/v1/responses", strings.NewReader(body))
-			if _, err := g.WrapRoundTripper(base).RoundTrip(req); err == nil || base.calls != 0 {
-				t.Fatalf("deny must stop the proxied call: err=%v calls=%d", err, base.calls)
+			defer resp.Body.Close()
+			if len(rec.requests) != 0 || base.body != body || base.calls != 1 {
+				t.Fatalf("checks=%d provider calls=%d body changed=%v", len(rec.requests), base.calls, base.body != body)
 			}
 		})
 	}
