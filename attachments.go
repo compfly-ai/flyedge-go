@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"regexp"
 	"strings"
 )
@@ -319,9 +320,14 @@ func AttachmentText(value any) string {
 
 func (g *Guard) mediaContent(value any) Content {
 	value = jsonValue(value)
-	if encoded, ok := value.(string); ok && len(encoded) <= mediaTransportLimit {
-		var decoded any
-		if json.Unmarshal([]byte(encoded), &decoded) == nil {
+	// Parse serialized JSON at any size, as the text scrubber does, so an oversized file
+	// still reaches PE as a size marker instead of disappearing with the scrubbed bytes.
+	if encoded, ok := value.(string); ok {
+		// UseNumber, as jsonValue does, so an ID above 2^53 is not rounded in the policy text.
+		dec := json.NewDecoder(strings.NewReader(encoded))
+		dec.UseNumber()
+		var decoded, rest any
+		if dec.Decode(&decoded) == nil && dec.Decode(&rest) == io.EOF {
 			value = decoded
 		}
 	}

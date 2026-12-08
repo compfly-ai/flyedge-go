@@ -58,14 +58,6 @@ func (t *guardRoundTripper) roundTripResponses(req *http.Request) (*http.Respons
 	req.ContentLength = int64(len(raw))
 	requestBody := raw
 	req.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(requestBody)), nil }
-	// Prism owns the model gates in proxy/gateway mode. Requires the paired
-	// Responses-capable Prism deployment; no duplicate out-of-band checks.
-	if t.guard.ModelMode() != ModelModeCheck {
-		for key, value := range enforce.IdentityHeaders(req.Context()) {
-			req.Header.Set(key, value)
-		}
-		return t.proxyForward(req, raw)
-	}
 	model, _ := body["model"].(string)
 	session := t.resolveSession(req)
 	check := func(ctx context.Context, stage Stage, content Content, metadata map[string]any) error {
@@ -80,6 +72,20 @@ func (t *guardRoundTripper) roundTripResponses(req *http.Request) (*http.Respons
 	prompt := Content{Full: responsesPrompt(body)}
 	if !t.guard.noAttachments {
 		prompt.Attachments = ExtractAttachments(body["input"])
+	}
+	// Prism owns the model gates in proxy/gateway mode. Requires the paired
+	// Responses-capable Prism deployment. Prism does not read attachments, so
+	// files get this SDK pre-LLM check first, as Chat Completions does.
+	if t.guard.ModelMode() != ModelModeCheck {
+		if len(prompt.Attachments) > 0 {
+			if err := check(req.Context(), StagePreLLM, prompt, map[string]any{"context_partial": partial}); err != nil {
+				return nil, err
+			}
+		}
+		for key, value := range enforce.IdentityHeaders(req.Context()) {
+			req.Header.Set(key, value)
+		}
+		return t.proxyForward(req, raw)
 	}
 	if err := check(req.Context(), StagePreLLM, prompt, map[string]any{"context_partial": partial}); err != nil {
 		return nil, err
