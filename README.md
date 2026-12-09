@@ -323,7 +323,7 @@ and reports `ErrConnectionRevoked`, `ErrConnectionExpired`, or
 `ErrInvocationOutcomeUnknown` when appropriate. With `AllowOperatorReconnect`
 enabled, `Wait()` stays blocked until local shutdown. Each operator request
 authorizes one fresh registration using the original invocation options and handler.
-Recovery is automatic when the broker acknowledges recovery protocol v1. No configuration switch is required. Older brokers remain usable, but cannot recover automatically. Transport failures enter one serialized recovery loop.
+Recovery is automatic when the broker acknowledges recovery protocol v1 or v2. No configuration switch is required. Older brokers remain usable, but cannot recover automatically. Transport failures enter one serialized recovery loop.
 Retries use jittered exponential backoff (0.5–1 second initially, up to 30 seconds)
 and respect `Retry-After`. Temporary HTTP 409 conflicts keep a short 0.5–1 second retry delay. Signed recovery requests prove ownership with the current socket token so compatible brokers can fence the old socket immediately, without waiting for its heartbeat timeout. HTTP 409 (including a pending handshake), 429, 5xx,
 and network failures are retryable. Authentication failures, missing/revoked leases,
@@ -332,9 +332,18 @@ last acknowledged lease deadline bound recovery. Recovery never renews a lease,
 changes its scope, or falls back to ordinary registration. It accepts a previously committed renewal even if its acknowledgement was lost. Initial registration
 failures still return to the caller; this loop starts after a ready connection.
 
-In-flight work is never replayed. Cancellation is
-cooperative and cannot reverse completed side effects. Each connection serves one
-active invocation at a time, with a maximum aggregate text output of 1 MiB.
+With recovery protocol v2, the SDK keeps the original handler running across socket
+loss and retains its cumulative output and terminal result until the broker
+acknowledges receipt. Redelivery of the same invocation does not execute the handler
+again. `TextDelta` returning nil means the text is retained locally, not necessarily
+delivered yet. Unacknowledged results count toward `MaxConcurrentInvocations`; text
+output is limited to 1 MiB per invocation. Original execution deadlines still apply.
+
+Protocol v1 retains its existing behavior: socket loss cancels interrupted handlers.
+Recovery requires the SDK process to remain alive and the lease to remain valid;
+it does not restart failed downstream provider calls. Cancellation is cooperative
+and cannot reverse completed side effects. Deploy recovery-v2 support to all gateway
+replicas before rolling out this SDK; drain v2 leases before rolling gateways back.
 
 The [reference concierge](examples/reference-agent/README.md) serves platform
 invocations by default, with optional location state, provider conversation history,
