@@ -45,6 +45,7 @@ func (t *guardRoundTripper) roundTripResponses(req *http.Request) (*http.Respons
 			}
 		}
 	}
+	t.guard.observeManifestModel(raw)
 	if t.guard.simCtl != nil {
 		if injected, ok := t.guard.simCtl.InjectLLMSystemMessage(req.URL.Host); ok {
 			injectResponsesInstructions(body, injected)

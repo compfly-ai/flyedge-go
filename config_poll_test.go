@@ -184,3 +184,19 @@ func TestModelModeDefaultsToCheck(t *testing.T) {
 		t.Fatal("SimulationActive should be false with no poll")
 	}
 }
+
+func TestObservedManifestPublishesWithoutServerRefresh(t *testing.T) {
+	fake := &fakeGateway{connectBody: []byte(`{"accepted":true}`), configBody: []byte(`{}`)}
+	g, err := flyedge.New(flyedge.Config{}, flyedge.WithEnforcer(fake), flyedge.WithHeartbeat(10*time.Millisecond))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Close()
+	if err := g.Connect(context.Background(), flyedge.ManifestInfo{Framework: "fixture"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.ObserveModelRequest(map[string]any{"system": "Read mail."}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, time.Second, func() bool { return fake.connectCount() >= 2 })
+}

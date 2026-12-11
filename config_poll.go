@@ -213,7 +213,10 @@ func (g *Guard) applyConfig(cr flyedgeConfigResponse) {
 		simCB(cr.Simulation)
 	}
 
-	if cr.ManifestRefreshRequired != nil && *cr.ManifestRefreshRequired {
+	g.pollMu.RLock()
+	dirty := g.manifestHash != "" && buildManifest(g.manifestInfo).ManifestHash != g.manifestHash
+	g.pollMu.RUnlock()
+	if dirty || cr.ManifestRefreshRequired != nil && *cr.ManifestRefreshRequired {
 		g.pollMu.RLock()
 		refresh := g.onManifestRefresh
 		g.pollMu.RUnlock()

@@ -126,6 +126,8 @@ func (t *guardRoundTripper) RoundTrip(req *http.Request) (*http.Response, error)
 	// Restore the body so the forwarded request is byte-identical.
 	setBody(body)
 
+	t.guard.observeManifestModel(body)
+
 	// config_inject: while a simulation is active in attack mode, rewrite the LLM request
 	// to insert an adversarial system message before it is checked + forwarded — the same seam the
 	// wrap already owns for pre_llm, flipped from observe to mutate.
