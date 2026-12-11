@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.11.4
+
+- Align rich manifest declarations and discovery with Prism, including prompt and tool artifacts and Gemini JSON-schema tools, for agents using platform invocation.
+- Preserve large numbers in serialized tool arguments and retain oversized tool files while reporting their inspection status.
 
 - Negotiate invocation recovery v2: retain running handlers, cumulative output and unacknowledged results across socket reconnects without executing a redelivered invocation twice. Preserve v1 behavior with older brokers and keep original deadlines and cancellation.
 
