@@ -1,0 +1,85 @@
+{
+  "framework": "manifest-fixture",
+  "system_prompt": "Read messages. Send email only when requested. 🌍",
+  "tool_definitions": [
+    {
+      "name": "send_email",
+      "type": "function",
+      "description": "Send a mock email",
+      "arguments": {
+        "to": "string",
+        "body": "string"
+      },
+      "return_fields": {
+        "sent": "boolean"
+      },
+      "return_format": "object"
+    }
+  ],
+  "model_definitions": [
+    {
+      "provider": "google",
+      "model_id": "gemini-test",
+      "usage": "chat"
+    }
+  ],
+  "mcp_servers": [
+    {
+      "id": "mail",
+      "transport": "streamable_http"
+    }
+  ],
+  "vector_stores": [
+    {
+      "provider": "local",
+      "index": "docs",
+      "dimension": 3
+    }
+  ],
+  "sub_agents": [
+    {
+      "name": "helper",
+      "framework": "native"
+    }
+  ],
+  "memory": [
+    {
+      "type": "conversation_buffer",
+      "provider": "in_memory"
+    }
+  ],
+  "skills": [
+    {
+      "name": "mail",
+      "signed": true,
+      "signature": {
+        "key": "fixture"
+      },
+      "metadata": {
+        "version": "1"
+      }
+    }
+  ],
+  "exposes": {
+    "mcp": {
+      "server_id": "assistant",
+      "tools_provided": [
+        "ask"
+      ]
+    },
+    "a2a": {
+      "agent_card_url": "https://example.invalid/card",
+      "capabilities": [
+        "mail"
+      ]
+    }
+  },
+  "framework_version": "1.2",
+  "runtime": "fixture-runtime",
+  "environment_info": {
+    "deployment": "local",
+    "region": "test",
+    "hostname": "fixture-host"
+  },
+  "capabilities_truncated": true
+}

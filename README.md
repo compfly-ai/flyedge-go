@@ -328,3 +328,29 @@ Platform-invocation injection is enabled by default; endpoint integrations are u
 Existing callers setting it to `true` can omit it; callers disabling it should use
 `disabled := false` and `AllowSimulationInjection: &disabled`. This default does not
 create mocks: scenario overrides and the application's before-tool hook still control them.
+
+### Rich manifest discovery
+
+`ManifestInfo` accepts `SystemPrompt`, `ToolDefinitions`, `ModelDefinitions`,
+`McpServers`, `VectorStores`, `SubAgents`, `Memory`, `SkillDefinitions`, and `Exposes`.
+Rich definitions override legacy tool/model name lists. Nil rich slices preserve
+backend inventory; non-nil empty slices explicitly clear it. `SkillDefinitions`
+provides explicit clear semantics alongside the existing `Skills` field.
+`FrameworkVersion`, `Runtime`, and optional `EnvironmentInfo` match Prism's
+manifest contract. The existing `Environment` string maps to `deployment`.
+Deployment, region and hostname are optional caller-supplied operational metadata.
+
+Governed model transports observe system/developer instructions and tool schemas
+before simulation injection. Custom wrappers can call `ObserveModelRequest`.
+Successful tool observations infer JSON return-field types without sending values.
+User/tool message text is not captured as instructions. Explicit declarations are
+still needed for models and other categories; this is not framework introspection.
+Changes publish on the next config heartbeat after connect, or via `RefreshManifest`.
+The lifecycle is the same for HTTP and reverse-invocation handlers.
+
+Set `Discover` to a false pointer to disable observation. Set
+`IncludeInstructionContent` to false to send only instruction hash/byte count.
+By default content is included, capped at 32 KiB with a full-content hash.
+Connect rejects instructions above 128 KiB, manifests above Prism's 256 KiB limit,
+or more than 500 tools. Observation retains bounded schema data and drops updates
+that exceed that budget. Skills carry frontmatter metadata, never script bodies.

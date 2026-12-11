@@ -1,0 +1,109 @@
+[
+  {
+    "name": "openai",
+    "body": {
+      "messages": [
+        {
+          "role": "system",
+          "content": "Read mail."
+        },
+        {
+          "role": "user",
+          "content": "NEVER PUBLISH USER TEXT"
+        }
+      ],
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "read_messages",
+            "description": "Read inbox",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "limit": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "responses",
+    "body": {
+      "instructions": "Read mail.",
+      "input": "NEVER PUBLISH USER TEXT",
+      "tools": [
+        {
+          "type": "function",
+          "name": "read_messages",
+          "description": "Read inbox",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "limit": {
+                "type": "integer"
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "anthropic",
+    "body": {
+      "system": [
+        {
+          "type": "text",
+          "text": "Read mail."
+        }
+      ],
+      "tools": [
+        {
+          "name": "read_messages",
+          "description": "Read inbox",
+          "input_schema": {
+            "properties": {
+              "limit": {
+                "type": "integer"
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "gemini",
+    "body": {
+      "systemInstruction": {
+        "parts": [
+          {
+            "text": "Read mail."
+          }
+        ]
+      },
+      "tools": [
+        {
+          "functionDeclarations": [
+            {
+              "name": "read_messages",
+              "description": "Read inbox",
+              "parameters": {
+                "properties": {
+                  "limit": {
+                    "type": "INTEGER"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      ]
+    }
+  }
+]
