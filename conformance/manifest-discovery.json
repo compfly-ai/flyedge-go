@@ -105,5 +105,34 @@
         }
       ]
     }
+  },
+  {
+    "name": "gemini-json-schema",
+    "body": {
+      "systemInstruction": {
+        "parts": [
+          {
+            "text": "Read mail."
+          }
+        ]
+      },
+      "tools": [
+        {
+          "functionDeclarations": [
+            {
+              "name": "read_messages",
+              "description": "Read inbox",
+              "parametersJsonSchema": {
+                "properties": {
+                  "limit": {
+                    "type": "INTEGER"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      ]
+    }
   }
 ]

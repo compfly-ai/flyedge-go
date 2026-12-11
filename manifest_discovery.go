@@ -95,6 +95,9 @@ func (info *ManifestInfo) observeTool(f map[string]any) {
 	}
 	schema, ok := f["parameters"].(map[string]any)
 	if !ok {
+		schema, ok = f["parametersJsonSchema"].(map[string]any)
+	}
+	if !ok {
 		schema, _ = f["input_schema"].(map[string]any)
 	}
 	if props, ok := schema["properties"].(map[string]any); ok {
