@@ -151,6 +151,7 @@ func (o InvocationOptions) validate() (InvocationOptions, error) {
 // InvocationWriter streams text to Platform. Returning nil from the handler completes
 // the response; returning an error fails it. A *DenyError (including a wrapped one)
 // reports a policy denial with Decision.Message to Platform. Calls after handler completion fail.
+// With recovery v2, TextDelta success acknowledges local retention, not delivery.
 type InvocationWriter interface {
 	TextDelta(context.Context, string) error
 }
@@ -184,16 +185,16 @@ type InvocationConnection struct {
 }
 
 type invocationLease struct {
-	token             string
-	contractVersion   string
-	recoverySupported bool
-	id                string
-	expiresAt         time.Time
-	leaseMu           sync.RWMutex
-	ws                *websocket.Conn
-	ctx               context.Context
-	cancel            context.CancelFunc
-	err               error
+	token            string
+	contractVersion  string
+	recoveryProtocol int
+	id               string
+	expiresAt        time.Time
+	leaseMu          sync.RWMutex
+	ws               *websocket.Conn
+	ctx              context.Context
+	cancel           context.CancelFunc
+	err              error
 }
 
 // ExpiresAt returns the latest acknowledged lease expiry. Automatic renewal advances it.
@@ -315,13 +316,19 @@ func (c *InvocationConnection) serve(ctx context.Context, g *Guard, opts Invocat
 	defer c.finish(g)
 	lease := c.lease
 	lastAttempt := ""
+	state := newInvocationSession(ctx, opts.MaxConcurrentInvocations)
+	defer func() { state.close() }()
 	for {
 		if lease != nil {
-			lease.serve(g, opts, handler)
+			lease.serve(g, opts, handler, state)
 			c.mu.Lock()
 			c.connected = false
 			c.mu.Unlock()
-			if lease.recoverySupported && errors.Is(lease.err, ErrInvocationOutcomeUnknown) && ctx.Err() == nil {
+			if lease.recoveryProtocol != 2 {
+				state.close()
+				state = newInvocationSession(ctx, opts.MaxConcurrentInvocations)
+			}
+			if lease.recoveryProtocol > 0 && errors.Is(lease.err, ErrInvocationOutcomeUnknown) && ctx.Err() == nil {
 				next, err := c.recover(ctx, g, opts, lease)
 				if err == nil {
 					lease = next
@@ -336,6 +343,8 @@ func (c *InvocationConnection) serve(ctx context.Context, g *Guard, opts Invocat
 				c.mu.Unlock()
 				lease.err = err
 			}
+			state.close()
+			state = newInvocationSession(ctx, opts.MaxConcurrentInvocations)
 			if c.reconnect == nil {
 				c.err = lease.err
 				return
@@ -393,11 +402,12 @@ func (g *Guard) openInvocationRequest(ctx context.Context, opts InvocationOption
 		ReconnectRequestID       string `json:"reconnect_request_id,omitempty"`
 		ScenarioExecutionVersion int    `json:"scenario_execution_version"`
 		AutoReconnect            bool   `json:"auto_reconnect"`
+		RecoveryProtocolVersion  int    `json:"recovery_protocol_version"`
 		Nonce                    string `json:"nonce"`
 		LeaseDurationSeconds     int64  `json:"lease_duration_seconds"`
 		TimeoutSeconds           int64  `json:"timeout_seconds"`
 	}{
-		AutoReconnect: true, InvocationOptions: opts, ReconnectRequestID: reconnectRequestID, ScenarioExecutionVersion: 2,
+		AutoReconnect: true, RecoveryProtocolVersion: 2, InvocationOptions: opts, ReconnectRequestID: reconnectRequestID, ScenarioExecutionVersion: 2,
 		Nonce: randID(), LeaseDurationSeconds: int64(opts.LeaseDuration / time.Second), TimeoutSeconds: int64(opts.RequestTimeout / time.Second),
 	})
 	if err != nil {
@@ -446,8 +456,11 @@ func (g *Guard) openInvocationRequest(ctx context.Context, opts InvocationOption
 	if err = json.Unmarshal(raw, &lease); err != nil {
 		return nil, err
 	}
-	if previous != nil && lease.RecoveryProtocolVersion != 1 {
-		return nil, errors.New("flyedge: broker does not support invocation recovery protocol v1")
+	if lease.RecoveryProtocolVersion < 0 || lease.RecoveryProtocolVersion > 2 {
+		return nil, errors.New("flyedge: unsupported invocation recovery protocol")
+	}
+	if previous != nil && lease.RecoveryProtocolVersion != previous.recoveryProtocol {
+		return nil, errors.New("flyedge: recovery changed the negotiated protocol")
 	}
 	if previous != nil && (lease.ID != previous.id || lease.ContractVersion != previous.contractVersion || lease.ExpiresAt.Before(previous.ExpiresAt())) {
 		return nil, errors.New("flyedge: recovery changed the authorized lease")
@@ -488,7 +501,7 @@ func (g *Guard) openInvocationRequest(ctx context.Context, opts InvocationOption
 		}
 		return nil, errors.New("flyedge: invocation connection did not become ready")
 	}
-	return &invocationLease{token: lease.Token, recoverySupported: lease.RecoveryProtocolVersion == 1, contractVersion: lease.ContractVersion, id: lease.ID, expiresAt: lease.ExpiresAt, ws: ws, ctx: cctx, cancel: cancel}, nil
+	return &invocationLease{token: lease.Token, recoveryProtocol: lease.RecoveryProtocolVersion, contractVersion: lease.ContractVersion, id: lease.ID, expiresAt: lease.ExpiresAt, ws: ws, ctx: cctx, cancel: cancel}, nil
 }
 
 type invocationOutput struct {
@@ -497,11 +510,19 @@ type invocationOutput struct {
 	id     string
 	closed bool
 	size   int
+	text   string
+	ctx    context.Context
 }
 
 func (w *invocationOutput) TextDelta(ctx context.Context, text string) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if w.ctx != nil && w.ctx.Err() != nil {
+		return w.ctx.Err()
+	}
 	if w.closed {
 		return errors.New("flyedge: invocation finished")
 	}
@@ -509,11 +530,21 @@ func (w *invocationOutput) TextDelta(ctx context.Context, text string) error {
 		return errors.New("flyedge: invocation output exceeds 1 MiB")
 	}
 	w.size += len(text)
+	if w.c.recoveryProtocol == 2 {
+		w.text += text
+		return nil
+	}
 	return w.c.send(ctx, invocationFrame{Type: "delta", ID: w.id, Text: text})
 }
 func (c *invocationLease) send(ctx context.Context, f invocationFrame) error {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
+	if c.recoveryProtocol == 2 && (f.Type == "completed" || f.Type == "failed" || f.Type == "output") {
+		return wsjson.Write(ctx, c.ws, struct {
+			invocationFrame
+			Text string `json:"text"`
+		}{f, f.Text})
+	}
 	return wsjson.Write(ctx, c.ws, f)
 }
 
@@ -541,17 +572,10 @@ func invocationHeartbeat(ctx context.Context, ws *websocket.Conn, interval, time
 	}
 }
 
-func (c *invocationLease) serve(g *Guard, o InvocationOptions, h InvocationHandler) {
+func (c *invocationLease) serve(g *Guard, o InvocationOptions, h InvocationHandler, state *invocationSession) {
 	defer c.cancel()
 	defer c.ws.CloseNow()
-	type result struct {
-		snapshot map[string]any
-		id       string
-		err      error
-		out      *invocationOutput
-		usage    *invocationUsageEnvelope
-	}
-	results := make(chan result, o.MaxConcurrentInvocations)
+	results := state.results
 	frames := make(chan invocationFrame)
 	readErr := make(chan error, 1)
 	heartbeatErr := make(chan error, 1)
@@ -572,14 +596,21 @@ func (c *invocationLease) serve(g *Guard, o InvocationOptions, h InvocationHandl
 			}
 		}
 	}()
-	type activeWork struct {
-		cancel  context.CancelFunc
-		session string
-		usage   *invocationUsage
+	active, sessions, seen := state.active, state.sessions, state.seen
+	retained := c.recoveryProtocol == 2
+	sent := map[string]int{}
+	flush := time.NewTicker(50 * time.Millisecond)
+	defer flush.Stop()
+	var flushAt <-chan time.Time
+	if retained {
+		flushAt = flush.C
 	}
-	active := map[string]activeWork{}
-	sessions := map[string]bool{}
-	seen := map[string]time.Time{}
+	for _, frame := range state.unacknowledged {
+		if c.send(c.ctx, frame) != nil {
+			c.err = ErrInvocationOutcomeUnknown
+			return
+		}
+	}
 	expiry := time.NewTimer(time.Until(c.ExpiresAt()))
 	defer expiry.Stop()
 	renewal := time.NewTimer(time.Until(c.ExpiresAt()) / 2)
@@ -589,12 +620,6 @@ func (c *invocationLease) serve(g *Guard, o InvocationOptions, h InvocationHandl
 		renewAt = renewal.C
 	}
 	pendingRenewal := ""
-	defer func() {
-		for _, work := range active {
-			work.usage.abandon()
-			work.cancel()
-		}
-	}()
 	for {
 		select {
 		case <-expiry.C:
@@ -624,6 +649,20 @@ func (c *invocationLease) serve(g *Guard, o InvocationOptions, h InvocationHandl
 		case err := <-readErr:
 			c.err = fmt.Errorf("%w: websocket read: %w", ErrInvocationOutcomeUnknown, err)
 			return
+		case <-flushAt:
+			for id, work := range active {
+				work.out.mu.Lock()
+				text := work.out.text
+				work.out.mu.Unlock()
+				if len(text) <= sent[id] {
+					continue
+				}
+				if c.send(c.ctx, invocationFrame{Type: "output", ID: id, Text: text}) != nil {
+					c.err = ErrInvocationOutcomeUnknown
+					return
+				}
+				sent[id] = len(text)
+			}
 		case r := <-results:
 			r.out.mu.Lock()
 			r.out.closed = true
@@ -646,6 +685,12 @@ func (c *invocationLease) serve(g *Guard, o InvocationOptions, h InvocationHandl
 					}{1, "policy_denied", denial.Decision.Message})
 					f.Error = string(payload)
 				}
+			}
+			if retained {
+				r.out.mu.Lock()
+				f.Text = r.out.text
+				r.out.mu.Unlock()
+				state.unacknowledged[r.id] = f
 			}
 			if c.send(c.ctx, f) != nil {
 				c.err = ErrInvocationOutcomeUnknown
@@ -671,9 +716,26 @@ func (c *invocationLease) serve(g *Guard, o InvocationOptions, h InvocationHandl
 			case "revoked":
 				c.err = ErrConnectionRevoked
 				return
+			case "ack":
+				if !retained {
+					c.err = errors.New("flyedge: unexpected invocation acknowledgement")
+					return
+				}
+				delete(state.unacknowledged, f.ID)
+				delete(sent, f.ID)
 			case "cancel":
 				if work, ok := active[f.ID]; ok {
 					work.cancel()
+				} else if _, done := state.unacknowledged[f.ID]; retained && !done {
+					if f.ID == "" || len(f.ID) > 128 || len(seen) >= 10000 {
+						c.err = errors.New("flyedge: invalid invocation cancellation")
+						return
+					}
+					seen[f.ID] = time.Now().Add(300 * time.Second)
+					if c.send(c.ctx, invocationFrame{Type: "failed", ID: f.ID, Error: "invocation cancelled"}) != nil {
+						c.err = ErrInvocationOutcomeUnknown
+						return
+					}
 				}
 			case "invoke":
 				if !time.Now().Before(c.ExpiresAt()) {
@@ -684,6 +746,18 @@ func (c *invocationLease) serve(g *Guard, o InvocationOptions, h InvocationHandl
 				if r == nil || r.ID == "" || len(r.ID) > 128 {
 					c.err = errors.New("flyedge: malformed invocation")
 					return
+				}
+				if retained {
+					if frame, ok := state.unacknowledged[r.ID]; ok {
+						if c.send(c.ctx, frame) != nil {
+							c.err = ErrInvocationOutcomeUnknown
+							return
+						}
+						continue
+					}
+					if _, ok := active[r.ID]; ok {
+						continue
+					}
 				}
 				reason := ""
 				permitted := false
@@ -702,7 +776,7 @@ func (c *invocationLease) serve(g *Guard, o InvocationOptions, h InvocationHandl
 					reason = err.Error()
 				} else if _, duplicate := seen[r.ID]; duplicate {
 					reason = "duplicate invocation"
-				} else if len(active) >= o.MaxConcurrentInvocations {
+				} else if len(active)+len(state.unacknowledged) >= o.MaxConcurrentInvocations {
 					reason = "handler busy"
 				} else if sessions[r.SessionID] {
 					reason = "session busy"
@@ -751,13 +825,15 @@ func (c *invocationLease) serve(g *Guard, o InvocationOptions, h InvocationHandl
 					}
 				}
 				seen[r.ID] = r.Deadline
+				if retained {
+					seen[r.ID] = r.Deadline.Add(300 * time.Second)
+				}
 				deadline := r.Deadline
 				if limit := time.Now().Add(o.RequestTimeout); deadline.After(limit) {
 					deadline = limit
 				}
-				work, stop := context.WithDeadline(c.ctx, deadline)
+				work, stop := context.WithDeadline(state.ctx, deadline)
 				usage := newInvocationUsage(g, r.ID, r.SessionID)
-				active[r.ID] = activeWork{stop, r.SessionID, usage}
 				sessions[r.SessionID] = true
 				work = ContextWithSession(work, r.SessionID)
 				work = context.WithValue(work, invocationUsageContextKey{}, usage)
@@ -767,7 +843,8 @@ func (c *invocationLease) serve(g *Guard, o InvocationOptions, h InvocationHandl
 					invocationTraceID = m[2]
 				}
 				work = context.WithValue(work, invocationContextKey{}, invocationScope{r.RunID, *o.AllowSimulationInjection})
-				out := &invocationOutput{c: c, id: r.ID}
+				out := &invocationOutput{c: c, id: r.ID, ctx: work}
+				active[r.ID] = invocationWork{stop, r.SessionID, usage, out}
 				planID := ""
 				if g.simCtl != nil {
 					planID = g.simCtl.ScenarioToken()
@@ -787,6 +864,9 @@ func (c *invocationLease) serve(g *Guard, o InvocationOptions, h InvocationHandl
 					}
 					// Freeze the handler boundary before scenario cleanup can block.
 					agentUsage := usage.finish()
+					out.mu.Lock()
+					out.closed = true
+					out.mu.Unlock()
 					var snapshot map[string]any
 					if g.simCtl != nil && len(req.ScenarioPlan) > 0 {
 						snapshot = g.simCtl.EndExecution(req.SessionID)
@@ -807,8 +887,8 @@ func (c *invocationLease) serve(g *Guard, o InvocationOptions, h InvocationHandl
 						g.simCtl.FinishScenario(req.RunID, req.SessionID, planID, err == nil)
 					}
 					select {
-					case results <- result{snapshot, req.ID, err, out, agentUsage}:
-					case <-c.ctx.Done():
+					case results <- invocationResult{snapshot, req.ID, err, out, agentUsage}:
+					case <-state.ctx.Done():
 					}
 				}(*r, usage)
 			default:

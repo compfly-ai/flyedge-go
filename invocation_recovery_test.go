@@ -9,6 +9,7 @@ import (
 	"errors"
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
+	"github.com/compfly-ai/flyedge-go/simulation"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -87,7 +88,7 @@ func TestRecoverySurvivesPendingHandshakeAndKeepsSessionAlive(t *testing.T) {
 	}
 	defer g.Close()
 	c := &InvocationConnection{}
-	lease, err := c.recover(ctx, g, InvocationOptions{AllowInsecureLoopback: true, LeaseDuration: time.Minute}, &invocationLease{id: id, expiresAt: expiry.Add(-10 * time.Second)})
+	lease, err := c.recover(ctx, g, InvocationOptions{AllowInsecureLoopback: true, LeaseDuration: time.Minute}, &invocationLease{id: id, recoveryProtocol: 1, expiresAt: expiry.Add(-10 * time.Second)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -231,5 +232,196 @@ func TestRecoveryConflictsDoNotGrowOutageBackoff(t *testing.T) {
 	}
 	if d := invocationRecoveryRetryDelay(10, &InvocationHTTPError{StatusCode: 503}); d < 15*time.Second {
 		t.Fatalf("outage retry too aggressive: %v", d)
+	}
+}
+
+func TestRecoveryV2RetainsHandlerAndCompletionUntilAck(t *testing.T) {
+	for _, mode := range []string{"offline", "active", "cancel", "deadline"} {
+		t.Run(mode, func(t *testing.T) { testRecoveryV2(t, mode) })
+	}
+}
+
+func testRecoveryV2(t *testing.T, mode string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, key, _ := ed25519.GenerateKey(nil)
+	der, _ := x509.MarshalPKCS8PrivateKey(key)
+	id := strings.Repeat("c", 32)
+	expiry := time.Now().Add(time.Minute)
+	var sockets, calls, nextCalls, registrations atomic.Int32
+	finish := make(chan struct{})
+	request := InvocationRequest{ID: "once", Purpose: PurposePlayground, SessionID: "eval:run:scenario", RunID: "run", Deadline: time.Now().Add(8 * time.Second), ScenarioPlan: json.RawMessage(`{"id":"plan","session_id":"eval:run:scenario","step_id":"turn_1","overrides":[]}`)}
+	outcome, outcomeError := "completed", ""
+	if mode == "cancel" {
+		outcome, outcomeError = "failed", context.Canceled.Error()
+	}
+	if mode == "deadline" {
+		outcome, outcomeError = "failed", context.DeadlineExceeded.Error()
+		request.Deadline = time.Now().Add(time.Second)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Error(err)
+				return
+			}
+			if r.Header.Get("X-CompFly-Signature") == "" {
+				t.Error("unsigned request")
+			}
+			switch r.URL.Path {
+			case "/v1/flyedge/invocations":
+				registrations.Add(1)
+				if body["recovery_protocol_version"] != float64(2) {
+					t.Error("in-flight recovery not offered")
+				}
+			case "/v1/flyedge/invocations/" + id + "/recover":
+				if mode == "deadline" && time.Now().Before(request.Deadline) {
+					select {
+					case <-time.After(time.Until(request.Deadline) + 20*time.Millisecond):
+					case <-ctx.Done():
+						return
+					}
+				}
+				if len(body) != 2 || body["previous_token"] != "fixture" || body["nonce"] == nil {
+					t.Error("recovery changed authorization")
+				}
+			default:
+				t.Error("unexpected request path")
+				w.WriteHeader(400)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": id, "token": "fixture", "expires_at": expiry, "recovery_protocol_version": 2})
+			return
+		}
+		ws, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer ws.CloseNow()
+		read := func() (invocationFrame, bool) {
+			var f invocationFrame
+			if err := wsjson.Read(ctx, ws, &f); err != nil {
+				t.Error(err)
+				return f, false
+			}
+			return f, true
+		}
+		_ = wsjson.Write(ctx, ws, invocationFrame{Type: "ready"})
+		n := sockets.Add(1)
+		_ = wsjson.Write(ctx, ws, invocationFrame{Type: "invoke", Request: &request})
+		if n == 1 {
+			f, ok := read()
+			if !ok {
+				return
+			}
+			if f.Text != "started" {
+				t.Errorf("initial output: %+v", f)
+			}
+			_ = ws.CloseNow()
+			if mode == "offline" {
+				close(finish)
+			}
+			return
+		}
+		released := false
+		for {
+			f, ok := read()
+			if !ok {
+				return
+			}
+			if f.Type == "output" {
+				if n == 2 && mode == "active" && !released {
+					released = true
+					close(finish)
+				}
+				if n == 2 && mode == "cancel" {
+					_ = wsjson.Write(ctx, ws, invocationFrame{Type: "cancel", ID: "once"})
+				}
+				continue
+			}
+			if f.Type != outcome || f.Error != outcomeError || f.ID != "once" || f.Text != func() string {
+				if mode == "cancel" || mode == "deadline" {
+					return "started"
+				}
+				return "started; finished offline"
+			}() {
+				t.Errorf("retained result: %+v", f)
+				return
+			}
+			if f.ScenarioSnapshot["plan_id"] != "plan" || f.ScenarioSnapshot["complete"] != true {
+				t.Errorf("lost scenario evidence: %+v", f)
+				return
+			}
+			break
+		}
+		if n == 2 {
+			return
+		} // Lose the acknowledgement and receive the same result again.
+		if n != 3 {
+			t.Error("unexpected additional reconnect")
+			return
+		}
+		_ = wsjson.Write(ctx, ws, invocationFrame{Type: "ack", ID: "once"})
+		_ = wsjson.Write(ctx, ws, invocationFrame{Type: "invoke", Request: &request})
+		for {
+			f, ok := read()
+			if !ok {
+				return
+			}
+			if f.Type == outcome && f.Error == outcomeError {
+				continue
+			} // Redelivery may race the initial cached completion.
+			if f.Type != "failed" || f.Error != "duplicate invocation" {
+				t.Errorf("duplicate after ack: %+v", f)
+			}
+			break
+		}
+		next := InvocationRequest{ID: "next", Purpose: PurposePlayground, SessionID: "next-session", Deadline: time.Now().Add(time.Second)}
+		_ = wsjson.Write(ctx, ws, invocationFrame{Type: "invoke", Request: &next})
+		var empty map[string]json.RawMessage
+		if err := wsjson.Read(ctx, ws, &empty); err != nil {
+			t.Error(err)
+			return
+		}
+		if string(empty["type"]) != `"completed"` || string(empty["text"]) != `""` {
+			t.Errorf("empty completion must carry text for v2: %s", empty)
+			return
+		}
+		_ = wsjson.Write(ctx, ws, invocationFrame{Type: "ack", ID: "next"})
+		_ = wsjson.Write(ctx, ws, invocationFrame{Type: "revoked"})
+		_, _, _ = ws.Read(ctx)
+	}))
+	defer server.Close()
+	g, err := New(Config{APIURL: server.URL, DID: "did:compfly:org:agent", KeyPEM: pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Close()
+	g.simCtl = simulation.New("test")
+	c, err := g.ServeInvocations(ctx, InvocationOptions{Environment: "dev", Purposes: []InvocationPurpose{PurposePlayground}, AllowInsecureLoopback: true}, func(ctx context.Context, r InvocationRequest, w InvocationWriter) error {
+		if r.ID == "next" {
+			nextCalls.Add(1)
+			return nil
+		}
+		calls.Add(1)
+		if err := w.TextDelta(ctx, "started"); err != nil {
+			return err
+		}
+		select {
+		case <-finish:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		return w.TextDelta(ctx, "; finished offline")
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Wait(); !errors.Is(err, ErrConnectionRevoked) {
+		t.Fatalf("connection: %v", err)
+	}
+	if calls.Load() != 1 || nextCalls.Load() != 1 || registrations.Load() != 1 || sockets.Load() != 3 {
+		t.Fatalf("calls=%d registrations=%d sockets=%d", calls.Load(), registrations.Load(), sockets.Load())
 	}
 }
